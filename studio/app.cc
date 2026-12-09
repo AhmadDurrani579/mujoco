@@ -19,6 +19,7 @@
 #include <cfloat>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -65,7 +66,8 @@
 #include "studio/ux/interaction.h"
 #include "studio/ux/picture_gui.h"
 #include "studio/ux/plugin.h"
-
+#include "LiDARVisualizationBridge.h"
+#include "render/filament/core/scene_view.h"
 namespace mujoco::studio {
 
 using PauseState = StepControl::PauseState;
@@ -165,6 +167,7 @@ App::App(Config config)
   mjv_defaultPerturb(&perturb_);
   mjv_defaultCamera(&camera_);
   mjv_defaultOption(&vis_options_);
+  vis_options_.geomgroup[5] = 1;
   for (int i = 0; i < mjNRNDFLAG; i++) {
     render_flags_[i] = (mjRNDSTRING[i][1][0] == '1');
   }
@@ -197,6 +200,9 @@ App::~App() {
   if (ImPlot::GetCurrentContext() != nullptr) {
     ImPlot::DestroyContext(nullptr);
   }
+  lidar_renderer_.reset();
+  lidar_view_renderer_.reset();
+
   mjv_freeScene(&plugin_scene_);
   model_holder_.reset();
   mj_deleteVFS(&vfs_);
@@ -217,6 +223,31 @@ void App::PhysicsThreadLoop() {
 #endif
 
 void App::SwitchGraphicsMode(int width, int height, GraphicsMode mode) {
+
+  // Invalidate cached LiDAR image metadata.
+  lidar_view_rendered_sequence_ = 0;
+  lidar_bev_rendered_sequence_ = 0;
+
+  lidar_view_rendered_timestamp_ = -1.0;
+  lidar_bev_rendered_timestamp_ = -1.0;
+
+  lidar_view_last_render_ = {};
+  lidar_bev_last_render_ = {};
+
+  // Release LiDAR resources before destroying
+  // the current Filament rendering context.
+
+  lidar_renderer_.reset();
+  lidar_view_renderer_.reset();
+  lidar_view_texture_ = 0;
+  lidar_view_target_ =
+      Renderer::kInvalidRenderTarget;
+  
+  lidar_bev_texture_ = 0;
+
+  lidar_bev_target_ =
+      Renderer::kInvalidRenderTarget;
+
   model_scene_.reset();
   imgui_bridge_.reset();
   renderer_.reset();
@@ -242,6 +273,37 @@ void App::SwitchGraphicsMode(int width, int height, GraphicsMode mode) {
   config.depth_format = mjPIXEL_FORMAT_DEPTH32F;
   renderer_->CreateRenderTarget("pixels", config);
   renderer_->CreateRenderTarget("tmp", config);
+  // ==========================================
+  // Independent LiDAR visualization target
+  // ==========================================
+
+  lidar_view_target_ =
+      renderer_->CreateRenderTarget(
+          "lidar_3d",
+          config
+      );
+
+  renderer_->ResizeRenderTarget(
+      lidar_view_target_,
+      kLiDARViewWidth,
+      kLiDARViewHeight
+  );
+
+  // ==============================================
+  // LiDAR BEV render target
+  // ==============================================
+
+  lidar_bev_target_ =
+      renderer_->CreateRenderTarget(
+          "lidar_bev",
+          config
+      );
+
+  renderer_->ResizeRenderTarget(
+      lidar_bev_target_,
+      kLiDARBEVWidth,
+      kLiDARBEVHeight
+  );
 
   imgui_bridge_ = std::make_unique<ImguiBridge>(renderer_->GetContext(), renderer_->GetScene("ux"));
 
@@ -389,16 +451,61 @@ void App::RecordLoadError(std::string_view error) {
 }
 
 void App::ResetPhysics() {
+
+  // Invalidate cached LiDAR image metadata.
+  lidar_view_rendered_sequence_ = 0;
+  lidar_bev_rendered_sequence_ = 0;
+
+  lidar_view_rendered_timestamp_ = -1.0;
+  lidar_bev_rendered_timestamp_ = -1.0;
+
+  lidar_view_last_render_ = {};
+  lidar_bev_last_render_ = {};
+
+
+  // ==========================================
+  // Clear previous LiDAR visualization snapshot
+  // ==========================================
+
+  LiDARVisualizationBridge::instance().clear();
+
+  // Hide the previous GPU point cloud and
+  // invalidate its sequence and timestamp.
+
+  lidar_renderer_.setEnabled(false);
+
+  lidar_view_renderer_.setEnabled(false);
+
+  // ==========================================
+  // Existing MuJoCo physics reset
+  // ==========================================
+
   if (has_model() && has_data()) {
-    if (tmp_.key_idx >= model()->nkey || tmp_.key_idx < -1) {
+
+    if (tmp_.key_idx >= model()->nkey ||
+        tmp_.key_idx < -1) {
+
       tmp_.key_idx = -1;
     }
-    mj_resetDataKeyframe(model(), data(), tmp_.key_idx);
+
+    mj_resetDataKeyframe(
+        model(),
+        data(),
+        tmp_.key_idx
+    );
+
     mj_forward(model(), data());
   }
-  ResetHistory(sim_history_, timeline_, has_model() ? model() : nullptr,
-               has_data() ? data() : nullptr);
+
+  ResetHistory(
+      sim_history_,
+      timeline_,
+      has_model() ? model() : nullptr,
+      has_data() ? data() : nullptr
+  );
+
   timer_prev_ = {};
+
   profiler_.ResetTimers();
 }
 
@@ -536,6 +643,1444 @@ bool App::Update() {
 
   return status == Window::Status::kRunning && !tmp_.should_exit;
 }
+// ==============================================
+// Update live LiDAR GPU visualization
+// ==============================================
+
+void App::UpdateLiDARVisualization()
+{
+    // Retrieve one immutable snapshot for
+    // both visualization scenes.
+
+    const auto snapshot =
+        LiDARVisualizationBridge::instance().latest();
+
+    // ==========================================
+    // No valid snapshot
+    // ==========================================
+
+    if (!snapshot) {
+
+        lidar_renderer_.setEnabled(false);
+
+        lidar_view_renderer_.setEnabled(false);
+
+        return;
+    }
+
+    // ==========================================
+    // Renderer 1: World overlay
+    // ==========================================
+
+    if (lidar_renderer_.isInitialized()) {
+
+        lidar_renderer_.setEnabled(
+            snapshot->isEnabled()
+        );
+
+        const auto previousSequence =
+            lidar_renderer_.sequence();
+
+        const auto previousTimestamp =
+            lidar_renderer_.timestamp();
+
+        const bool updated =
+            lidar_renderer_.update(*snapshot);
+
+        if (updated) {
+
+            const auto currentSequence =
+                lidar_renderer_.sequence();
+
+            const bool newScan =
+                currentSequence != previousSequence ||
+                lidar_renderer_.timestamp() !=
+                    previousTimestamp;
+
+            if (newScan &&
+                currentSequence > 0 &&
+                currentSequence % 10 == 1) {
+
+                std::printf(
+                    "[F1 LIDAR GPU] "
+                    "t=%.3f scan=%llu "
+                    "points=%zu capacity=%zu "
+                    "upload=%.3fms\n",
+
+                    lidar_renderer_.timestamp(),
+
+                    static_cast<unsigned long long>(
+                        currentSequence
+                    ),
+
+                    lidar_renderer_.pointCount(),
+
+                    lidar_renderer_.capacity(),
+
+                    lidar_renderer_.uploadTimeMs()
+                );
+            }
+        }
+    }
+
+    // ==========================================
+    // Renderer 2: Independent LiDAR scene
+    // ==========================================
+
+    if (lidar_view_renderer_.isInitialized()) {
+
+        lidar_view_renderer_.setEnabled(
+            snapshot->isEnabled()
+        );
+
+        const auto previousSequence =
+            lidar_view_renderer_.sequence();
+
+        const auto previousTimestamp =
+            lidar_view_renderer_.timestamp();
+
+        const bool updated =
+            lidar_view_renderer_.update(*snapshot);
+
+        if (updated) {
+
+            const auto currentSequence =
+                lidar_view_renderer_.sequence();
+
+            const bool newScan =
+                currentSequence != previousSequence ||
+                lidar_view_renderer_.timestamp() !=
+                    previousTimestamp;
+
+            if (newScan &&
+                currentSequence > 0 &&
+                currentSequence % 10 == 1) {
+
+                std::printf(
+                    "[F1 LIDAR VIEW] "
+                    "t=%.3f scan=%llu "
+                    "points=%zu upload=%.3fms\n",
+
+                    lidar_view_renderer_.timestamp(),
+
+                    static_cast<unsigned long long>(
+                        currentSequence
+                    ),
+
+                    lidar_view_renderer_.pointCount(),
+
+                    lidar_view_renderer_.uploadTimeMs()
+                );
+
+                std::fflush(stdout);
+            }
+        }
+    }
+}
+
+// ==============================================
+// LiDAR visualization refresh-rate limiter
+// ==============================================
+
+bool App::ShouldRenderLiDAR(
+    LiDARRenderClock::time_point lastRender
+) const
+{
+    // Allow the first rendering submission.
+
+    if (lastRender ==
+        LiDARRenderClock::time_point{}) {
+
+        return true;
+    }
+
+    const auto now =
+        LiDARRenderClock::now();
+
+    const double elapsedSeconds =
+        std::chrono::duration<double>(
+            now - lastRender
+        ).count();
+
+    return elapsedSeconds >=
+           kLiDARRenderInterval;
+}
+
+// ==============================================
+// Render independent LiDAR-only 3D scene
+// ==============================================
+
+
+// ==============================================
+// Event-driven perspective LiDAR rendering
+// ==============================================
+
+bool App::LiDARViewNeedsRender() const
+{
+    if (!lidar_view_renderer_.isInitialized() ||
+        !lidar_view_renderer_.isEnabled() ||
+        lidar_view_renderer_.sequence() == 0 ||
+        lidar_view_renderer_.pointCount() == 0) {
+
+        return false;
+    }
+
+    if (lidar_view_texture_ != 0 &&
+        lidar_view_renderer_.isEnabled() &&
+        lidar_view_renderer_.sequence() > 0 &&
+        lidar_view_renderer_.pointCount() > 0) {
+       
+          return true;
+    }
+
+    const bool scanChanged =
+        lidar_view_renderer_.sequence() !=
+            lidar_view_rendered_sequence_ ||
+
+        lidar_view_renderer_.timestamp() !=
+            lidar_view_rendered_timestamp_;
+
+    const bool cameraChanged =
+
+        std::abs(
+            lidar_view_azimuth_ -
+            lidar_view_rendered_azimuth_
+        ) > 0.001f ||
+
+        std::abs(
+            lidar_view_elevation_ -
+            lidar_view_rendered_elevation_
+        ) > 0.001f ||
+
+        std::abs(
+            lidar_view_distance_ -
+            lidar_view_rendered_distance_
+        ) > 0.001f;
+
+    return scanChanged || cameraChanged;
+}
+
+
+// ==============================================
+// Event-driven BEV LiDAR rendering
+// ==============================================
+
+bool App::LiDARBEVNeedsRender() const
+{
+    if (!lidar_view_renderer_.isInitialized() ||
+        !lidar_view_renderer_.isEnabled() ||
+        lidar_view_renderer_.sequence() == 0 ||
+        lidar_view_renderer_.pointCount() == 0) {
+
+        return false;
+    }
+
+    if (lidar_bev_texture_ == 0) {
+        return true;
+    }
+
+    const bool scanChanged =
+        lidar_view_renderer_.sequence() !=
+            lidar_bev_rendered_sequence_ ||
+
+        lidar_view_renderer_.timestamp() !=
+            lidar_bev_rendered_timestamp_;
+
+    const bool rangeChanged =
+        std::abs(
+            lidar_bev_range_ -
+            lidar_bev_rendered_range_
+        ) > 0.001f;
+
+    return scanChanged || rangeChanged;
+}
+
+void App::RenderLiDARView()
+{
+    // ==========================================
+    // Validate rendering resources
+    // ==========================================
+
+    if (!renderer_ ||
+        !imgui_bridge_ ||
+        !has_model() ||
+        !has_data() ||
+        !lidar_view_renderer_.isInitialized()) {
+
+        return;
+    }
+
+    if (lidar_view_target_ ==
+        Renderer::kInvalidRenderTarget) {
+
+        return;
+    }
+
+    // ==========================================
+    // Locate LiDAR sensor in the simulation
+    // ==========================================
+
+    const int lidarSiteId = mj_name2id(
+        model(),
+        mjOBJ_SITE,
+        "lidar_link"
+    );
+
+    if (lidarSiteId < 0) {
+
+        return;
+    }
+
+    // Current LiDAR position in world coordinates.
+
+    const mjtNum* sensorPosition =
+        data()->site_xpos + 3 * lidarSiteId;
+
+    // ==========================================
+    // Configure independent perspective camera
+    // ==========================================
+
+    mjvCamera lidarCamera;
+
+    mjv_defaultCamera(&lidarCamera);
+
+    lidarCamera.type = mjCAMERA_FREE;
+
+    // Look towards the current sensor position.
+
+    lidarCamera.lookat[0] = sensorPosition[0];
+    lidarCamera.lookat[1] = sensorPosition[1];
+    lidarCamera.lookat[2] = sensorPosition[2];
+
+    lidarCamera.azimuth =
+        lidar_view_azimuth_;
+
+    lidarCamera.elevation =
+        lidar_view_elevation_;
+
+    lidarCamera.distance =
+        lidar_view_distance_;
+
+    // ==========================================
+    // Configure independent Filament view
+    // ==========================================
+
+    Renderer::View view;
+
+    view.scene =
+        renderer_->GetSceneHandle("lidar");
+
+    if (view.scene == Renderer::kInvalidScene) {
+
+        return;
+    }
+
+    view.render_target =
+        lidar_view_target_;
+
+    view.camera =
+        mjv_camera2GLCamera(
+            model(),
+            data(),
+            &lidarCamera
+        );
+
+    // Force perspective projection.
+
+    view.camera.orthographic = false;
+
+    // ==========================================
+    // Disable unnecessary rendering effects
+    // ==========================================
+
+    view.draw_mode = mjDRAW_MODE_DEFAULT;
+
+    view.shadows = false;
+
+    view.reflections = false;
+
+    view.skybox = false;
+
+    view.haze = false;
+
+    view.post_processing = false;
+
+    // The LiDAR material is unlit, so no
+    // additional lighting is required.
+
+    view.headlight.reset();
+
+    // ==========================================
+    // Render the independent LiDAR scene
+    // ==========================================
+
+    Renderer::View views[1] = {
+
+        view
+    };
+
+    renderer_->Render(views);
+
+    // ==========================================
+    // Retrieve rendered RGB image
+    // ==========================================
+
+    const auto pixels =
+        renderer_->GetPixels(
+            lidar_view_target_
+        );
+
+    if (pixels.empty()) {
+
+        return;
+    }
+
+    // ==========================================
+    // Upload rendered image to ImGui texture
+    // ==========================================
+
+    lidar_view_texture_ =
+        imgui_bridge_->UploadImage(
+            lidar_view_texture_,
+            pixels,
+            kLiDARViewWidth,
+            kLiDARViewHeight
+        );
+
+    // Record cached perspective image state.
+    if (lidar_view_texture_ != 0) {
+
+        lidar_view_rendered_sequence_ =
+            lidar_view_renderer_.sequence();
+
+        lidar_view_rendered_timestamp_ =
+            lidar_view_renderer_.timestamp();
+
+        lidar_view_rendered_azimuth_ =
+            lidar_view_azimuth_;
+
+        lidar_view_rendered_elevation_ =
+            lidar_view_elevation_;
+
+        lidar_view_rendered_distance_ =
+            lidar_view_distance_;
+    }
+
+}
+
+// ==============================================
+// Render LiDAR Bird's-Eye View
+// ==============================================
+
+void App::RenderLiDARBEV()
+{
+    // ==========================================
+    // Validate resources
+    // ==========================================
+
+    if (!renderer_ ||
+        !imgui_bridge_ ||
+        !has_model() ||
+        !has_data() ||
+        !lidar_view_renderer_.isInitialized()) {
+
+        return;
+    }
+
+    if (lidar_bev_target_ ==
+        Renderer::kInvalidRenderTarget) {
+
+        return;
+    }
+
+    // ==========================================
+    // Locate LiDAR sensor
+    // ==========================================
+
+    const int lidarSiteId = mj_name2id(
+        model(),
+        mjOBJ_SITE,
+        "lidar_link"
+    );
+
+    if (lidarSiteId < 0) {
+
+        return;
+    }
+
+    const mjtNum* position =
+        data()->site_xpos + 3 * lidarSiteId;
+
+    const mjtNum* rotation =
+        data()->site_xmat + 9 * lidarSiteId;
+
+    // ==========================================
+    // Extract vehicle forward direction
+    // ==========================================
+
+    // Sensor local X axis expressed in world
+    // coordinates, projected onto the XY plane.
+
+    float forwardX =
+        static_cast<float>(rotation[0]);
+
+    float forwardY =
+        static_cast<float>(rotation[3]);
+
+    const float forwardNorm =
+        std::sqrt(
+            forwardX * forwardX +
+            forwardY * forwardY
+        );
+
+    if (forwardNorm < 1e-6f) {
+
+        return;
+    }
+
+    forwardX /= forwardNorm;
+    forwardY /= forwardNorm;
+
+    // ==========================================
+    // Configure independent Filament view
+    // ==========================================
+
+    Renderer::View view;
+
+    view.scene =
+        renderer_->GetSceneHandle("lidar");
+
+    if (view.scene == Renderer::kInvalidScene) {
+
+        return;
+    }
+
+    view.render_target =
+        lidar_bev_target_;
+
+    // ==========================================
+    // Orthographic camera position
+    // ==========================================
+
+    view.camera.orthographic = true;
+
+    view.camera.pos[0] =
+        static_cast<float>(position[0]);
+
+    view.camera.pos[1] =
+        static_cast<float>(position[1]);
+
+    view.camera.pos[2] =
+        static_cast<float>(position[2]) + 250.0f;
+
+    // Camera points directly downwards.
+
+    view.camera.forward[0] = 0.0f;
+    view.camera.forward[1] = 0.0f;
+    view.camera.forward[2] = -1.0f;
+
+    // Vehicle forward direction appears
+    // at the top of the BEV image.
+
+    view.camera.up[0] = forwardX;
+    view.camera.up[1] = forwardY;
+    view.camera.up[2] = 0.0f;
+
+    // ==========================================
+    // Orthographic projection
+    // ==========================================
+
+    const float range =
+        lidar_bev_range_;
+
+    view.camera.frustum_center = 0.0f;
+
+    view.camera.frustum_width = range;
+
+    view.camera.frustum_top = range;
+
+    view.camera.frustum_bottom = -range;
+
+    view.camera.frustum_near = 0.1f;
+
+    view.camera.frustum_far = 500.0f;
+
+    // ==========================================
+    // Disable unnecessary rendering effects
+    // ==========================================
+
+    view.draw_mode = mjDRAW_MODE_DEFAULT;
+
+    view.shadows = false;
+    view.reflections = false;
+    view.skybox = false;
+    view.haze = false;
+    view.post_processing = false;
+
+    view.headlight.reset();
+
+    // ==========================================
+    // Render the existing LiDAR-only scene
+    // ==========================================
+
+    Renderer::View views[1] = {view};
+
+    renderer_->Render(views);
+
+    // ==========================================
+    // Retrieve BEV image
+    // ==========================================
+
+    const auto pixels =
+        renderer_->GetPixels(
+            lidar_bev_target_
+        );
+
+    if (pixels.empty()) {
+
+        return;
+    }
+
+    // ==========================================
+    // Upload BEV image to ImGui
+    // ==========================================
+
+    lidar_bev_texture_ =
+        imgui_bridge_->UploadImage(
+            lidar_bev_texture_,
+            pixels,
+            kLiDARBEVWidth,
+            kLiDARBEVHeight
+        );
+
+    // Record cached BEV image state.
+    if (lidar_bev_texture_ != 0) {
+
+        lidar_bev_rendered_sequence_ =
+            lidar_view_renderer_.sequence();
+
+        lidar_bev_rendered_timestamp_ =
+            lidar_view_renderer_.timestamp();
+
+        lidar_bev_rendered_range_ =
+            lidar_bev_range_;
+    }
+
+    
+    // Store the viewing range associated with
+    // the newly rendered texture.
+
+    if (lidar_bev_texture_ != 0) {
+
+        lidar_bev_rendered_range_ =
+            lidar_bev_range_;
+    }
+    
+}
+
+// ==============================================
+// LiDAR BEV visualization window
+// ==============================================
+
+// ==============================================
+// Optimized LiDAR Bird's-Eye View GUI
+// ==============================================
+
+void App::DrawLiDARBEVGui()
+{
+    // ==========================================
+    // Validate visualization state
+    // ==========================================
+
+    if (!lidar_bev_visible_ ||
+        !lidar_view_renderer_.isInitialized()) {
+
+        return;
+    }
+
+    // ==========================================
+    // Configure window
+    // ==========================================
+
+    ImGui::SetNextWindowSize(
+        ImVec2(650.0f, 750.0f),
+        ImGuiCond_FirstUseEver
+    );
+
+    if (ImGui::Begin("LiDAR Bird's-Eye View")) {
+
+        // ======================================
+        // LiDAR sensor information
+        // ======================================
+
+        ImGui::TextUnformatted(
+            "Ouster OS1-64 | Vehicle-aligned BEV"
+        );
+
+        ImGui::Text(
+            "Points: %zu | Scan: %llu",
+            lidar_view_renderer_.pointCount(),
+
+            static_cast<unsigned long long>(
+                lidar_view_renderer_.sequence()
+            )
+        );
+
+        ImGui::Text(
+            "Scan time: %.3f s",
+            lidar_view_renderer_.timestamp()
+        );
+
+        ImGui::Separator();
+
+        // ======================================
+        // Rendering performance telemetry
+        // ======================================
+
+        ImGui::Text(
+            "BEV image render: %.2f ms",
+            lidar_bev_render_ms_
+        );
+
+        ImGui::Text(
+            "Render submissions: %llu",
+
+            static_cast<unsigned long long>(
+                lidar_bev_render_count_
+            )
+        );
+
+        ImGui::Text(
+            "Maximum refresh: %.1f Hz",
+            kLiDARRenderFrequency
+        );
+
+        ImGui::TextUnformatted(
+            "Rendering mode: Cached texture"
+        );
+
+        ImGui::Separator();
+
+        // ======================================
+        // BEV viewing controls
+        // ======================================
+
+        ImGui::SliderFloat(
+            "Viewing range",
+            &lidar_bev_range_,
+            10.0f,
+            200.0f,
+            "%.1f m"
+        );
+
+        ImGui::Checkbox(
+            "Metric grid",
+            &lidar_bev_show_grid_
+        );
+
+        ImGui::SameLine();
+
+        ImGui::Checkbox(
+            "Vehicle indicator",
+            &lidar_bev_show_vehicle_
+        );
+
+        if (ImGui::Button("Reset BEV")) {
+
+            lidar_bev_range_ = 50.0f;
+        }
+
+        ImGui::Text(
+            "Requested coverage: %.0f x %.0f m",
+            2.0f * lidar_bev_range_,
+            2.0f * lidar_bev_range_
+        );
+
+        ImGui::Separator();
+
+        // ======================================
+        // Validate latest LiDAR scan
+        // ======================================
+
+        const bool hasValidScan =
+            lidar_view_renderer_.isEnabled() &&
+            lidar_view_renderer_.sequence() > 0 &&
+            lidar_view_renderer_.pointCount() > 0;
+
+        // ======================================
+        // Render BEV image at limited rate
+        // ======================================
+
+        // Do not submit unnecessary GPU work
+        // before the first valid LiDAR scan.
+
+        if (hasValidScan &&
+            LiDARBEVNeedsRender() &&
+            ShouldRenderLiDAR(lidar_bev_last_render_)) {
+
+            const auto start =
+                LiDARRenderClock::now();
+
+            // Render and update existing texture.
+
+            RenderLiDARBEV();
+
+            const auto end =
+                LiDARRenderClock::now();
+
+            // Measure total CPU-side elapsed
+            // rendering and texture upload time.
+
+            lidar_bev_render_ms_ =
+                std::chrono::duration<
+                    double,
+                    std::milli
+                >(
+                    end - start
+                ).count();
+
+            // Update wall-clock refresh limiter.
+
+            lidar_bev_last_render_ = end;
+
+            // Count rendering attempts.
+
+            ++lidar_bev_render_count_;
+        }
+
+        // ======================================
+        // Display cached BEV texture
+        // ======================================
+
+        if (hasValidScan &&
+            lidar_bev_texture_ != 0) {
+
+            const ImVec2 available =
+                ImGui::GetContentRegionAvail();
+
+            const float imageSize =
+                std::max(
+                    1.0f,
+                    std::min(
+                        available.x,
+                        available.y - 25.0f
+                    )
+                );
+
+            // Reuse the existing GPU texture
+            // between rendering submissions.
+
+            ImGui::Image(
+                static_cast<ImTextureID>(
+                    lidar_bev_texture_
+                ),
+                ImVec2(
+                    imageSize,
+                    imageSize
+                )
+            );
+
+            // ==================================
+            // Image screen coordinates
+            // ==================================
+
+            const ImVec2 imageMin =
+                ImGui::GetItemRectMin();
+
+            const ImVec2 imageMax =
+                ImGui::GetItemRectMax();
+
+            const ImVec2 centre(
+                (imageMin.x + imageMax.x) * 0.5f,
+                (imageMin.y + imageMax.y) * 0.5f
+            );
+
+            // Use the range associated with the
+            // cached image, not the pending slider
+            // value.
+
+            const float displayedRange =
+                lidar_bev_rendered_range_;
+
+            const float pixelsPerMetre =
+                imageSize /
+                (2.0f * displayedRange);
+
+            ImDrawList* drawList =
+                ImGui::GetWindowDrawList();
+
+            drawList->PushClipRect(
+                imageMin,
+                imageMax,
+                true
+            );
+
+            // ==================================
+            // Draw metric grid
+            // ==================================
+
+            if (lidar_bev_show_grid_) {
+
+                constexpr float gridSpacing =
+                    10.0f;
+
+                const float gridPixels =
+                    gridSpacing * pixelsPerMetre;
+
+                const int gridCount =
+                    static_cast<int>(
+                        displayedRange /
+                        gridSpacing
+                    );
+
+                const ImU32 gridColour =
+                    IM_COL32(100, 130, 150, 65);
+
+                for (int i = -gridCount;
+                     i <= gridCount;
+                     ++i) {
+
+                    const float offset =
+                        i * gridPixels;
+
+                    // Vertical grid line.
+
+                    drawList->AddLine(
+                        ImVec2(
+                            centre.x + offset,
+                            imageMin.y
+                        ),
+                        ImVec2(
+                            centre.x + offset,
+                            imageMax.y
+                        ),
+                        gridColour
+                    );
+
+                    // Horizontal grid line.
+
+                    drawList->AddLine(
+                        ImVec2(
+                            imageMin.x,
+                            centre.y + offset
+                        ),
+                        ImVec2(
+                            imageMax.x,
+                            centre.y + offset
+                        ),
+                        gridColour
+                    );
+                }
+
+                // Distance scale information.
+
+                drawList->AddText(
+                    ImVec2(
+                        imageMin.x + 8.0f,
+                        imageMax.y - 22.0f
+                    ),
+                    IM_COL32(220, 220, 220, 255),
+                    "Grid: 10 m"
+                );
+            }
+
+            // ==================================
+            // Vehicle indicator
+            // ==================================
+
+            if (lidar_bev_show_vehicle_) {
+
+                constexpr float vehicleLength =
+                    5.5f;
+
+                constexpr float vehicleWidth =
+                    2.0f;
+
+                const float halfLength =
+                    vehicleLength *
+                    pixelsPerMetre * 0.5f;
+
+                const float halfWidth =
+                    vehicleWidth *
+                    pixelsPerMetre * 0.5f;
+
+                // Vehicle body.
+
+                drawList->AddRectFilled(
+                    ImVec2(
+                        centre.x - halfWidth,
+                        centre.y - halfLength
+                    ),
+                    ImVec2(
+                        centre.x + halfWidth,
+                        centre.y + halfLength
+                    ),
+                    IM_COL32(230, 230, 230, 255),
+                    2.0f
+                );
+
+                // Forward direction arrow.
+
+                const float arrowY =
+                    centre.y - halfLength;
+
+                drawList->AddTriangleFilled(
+                    ImVec2(
+                        centre.x,
+                        arrowY - 12.0f
+                    ),
+                    ImVec2(
+                        centre.x - 5.0f,
+                        arrowY
+                    ),
+                    ImVec2(
+                        centre.x + 5.0f,
+                        arrowY
+                    ),
+                    IM_COL32(255, 80, 50, 255)
+                );
+
+                // Heading label.
+
+                drawList->AddText(
+                    ImVec2(
+                        centre.x - 27.0f,
+                        imageMin.y + 8.0f
+                    ),
+                    IM_COL32(255, 255, 255, 255),
+                    "FORWARD"
+                );
+            }
+
+            drawList->PopClipRect();
+
+            // ==================================
+            // Mouse wheel zoom
+            // ==================================
+
+            if (ImGui::IsItemHovered()) {
+
+                const float wheel =
+                    ImGui::GetIO().MouseWheel;
+
+                if (wheel != 0.0f) {
+
+                    lidar_bev_range_ =
+                        std::clamp(
+                            lidar_bev_range_ *
+                                std::pow(
+                                    0.9f,
+                                    wheel
+                                ),
+                            10.0f,
+                            200.0f
+                        );
+                }
+            }
+
+        } else {
+
+            // Do not display a stale point cloud
+            // when the sensor has no valid scan.
+
+            ImGui::TextUnformatted(
+                "Waiting for valid LiDAR scan..."
+            );
+        }
+
+        ImGui::Separator();
+
+        ImGui::TextDisabled(
+            "Mouse wheel: Zoom | Forward: Up"
+        );
+
+        ImGui::TextDisabled(
+            "Offscreen rendering rate limited."
+        );
+    }
+
+    ImGui::End();
+}
+
+// ==============================================
+// Independent LiDAR 3D visualization window
+// ==============================================
+
+void App::DrawLiDARViewGui()
+{
+    if (!lidar_view_visible_) {
+        return;
+    }
+
+    if (!lidar_view_renderer_.isInitialized()) {
+        return;
+    }
+
+    // ==========================================
+    // Configure initial window dimensions
+    // ==========================================
+
+    ImGui::SetNextWindowSize(
+        ImVec2(600.0f, 650.0f),
+        ImGuiCond_FirstUseEver
+    );
+
+    if (ImGui::Begin("LiDAR 3D World")) {
+
+        // ======================================
+        // Sensor information
+        // ======================================
+
+        ImGui::TextUnformatted(
+            "Ouster OS1-64 | Live Point Cloud"
+        );
+
+        ImGui::Text(
+            "Points: %zu / %zu",
+            lidar_view_renderer_.pointCount(),
+            lidar_view_renderer_.capacity()
+        );
+
+        ImGui::Text(
+            "Scan: %llu | Time: %.3f s",
+
+            static_cast<unsigned long long>(
+                lidar_view_renderer_.sequence()
+            ),
+
+            lidar_view_renderer_.timestamp()
+        );
+
+        ImGui::Text(
+            "CPU upload: %.3f ms",
+            lidar_view_renderer_.uploadTimeMs()
+        );
+
+        // ======================================
+        // Rendering performance telemetry
+        // ======================================
+
+        ImGui::Text(
+            "Image render: %.2f ms",
+            lidar_view_render_ms_
+        );
+
+        ImGui::Text(
+            "Render submissions: %llu",
+
+            static_cast<unsigned long long>(
+                lidar_view_render_count_
+            )
+        );
+
+        ImGui::Text(
+            "Maximum refresh: %.1f Hz",
+            kLiDARRenderFrequency
+        );
+
+        ImGui::Text(
+            "Resolution: %d x %d",
+            static_cast<int>(kLiDARViewWidth),
+            static_cast<int>(kLiDARViewHeight)
+        );
+
+        ImGui::TextUnformatted(
+            "Rendering mode: Cached texture"
+        );
+
+        ImGui::Separator();
+
+        // ======================================
+        // Camera controls
+        // ======================================
+
+        ImGui::SliderFloat(
+            "Azimuth",
+            &lidar_view_azimuth_,
+            -180.0f,
+            180.0f,
+            "%.1f deg"
+        );
+
+        ImGui::SliderFloat(
+            "Elevation",
+            &lidar_view_elevation_,
+            -89.0f,
+            -5.0f,
+            "%.1f deg"
+        );
+
+        ImGui::SliderFloat(
+            "Distance",
+            &lidar_view_distance_,
+            5.0f,
+            200.0f,
+            "%.1f m"
+        );
+
+        if (ImGui::Button("Reset Camera")) {
+
+            lidar_view_azimuth_ = 135.0f;
+            lidar_view_elevation_ = -30.0f;
+            lidar_view_distance_ = 60.0f;
+        }
+
+        ImGui::Separator();
+
+        // ======================================
+        // Validate current LiDAR scan
+        // ======================================
+
+        const bool visualizationEnabled =
+            lidar_view_renderer_.isEnabled();
+
+        const bool hasValidScan =
+            visualizationEnabled &&
+            lidar_view_renderer_.sequence() > 0 &&
+            lidar_view_renderer_.pointCount() > 0;
+
+        // ======================================
+        // Event-driven rendering at maximum 5 Hz
+        // ======================================
+
+        if (hasValidScan &&
+            LiDARViewNeedsRender() &&
+            ShouldRenderLiDAR(
+                lidar_view_last_render_)) {
+
+            const auto start =
+                LiDARRenderClock::now();
+
+            RenderLiDARView();
+
+            const auto end =
+                LiDARRenderClock::now();
+
+            lidar_view_render_ms_ =
+                std::chrono::duration<double, std::milli>(
+                    end - start
+                ).count();
+
+            lidar_view_last_render_ = end;
+
+            ++lidar_view_render_count_;
+        }
+
+        // ======================================
+        // Display cached LiDAR image
+        // ======================================
+
+        if (hasValidScan &&
+            lidar_view_texture_ != 0 &&
+            lidar_view_rendered_sequence_ > 0) {
+
+            // ==================================
+            // Preserve the original aspect ratio
+            // ==================================
+
+            const float aspectRatio =
+                static_cast<float>(
+                    kLiDARViewWidth
+                ) /
+                static_cast<float>(
+                    kLiDARViewHeight
+                );
+
+            // ==================================
+            // Calculate available panel space
+            // ==================================
+
+            const ImVec2 available =
+                ImGui::GetContentRegionAvail();
+
+            const float maxWidth =
+                std::max(
+                    0.0f,
+                    available.x
+                );
+
+            // Reserve space for footer information.
+
+            const float footerHeight =
+                ImGui::GetTextLineHeightWithSpacing() *
+                    4.0f;
+
+            const float maxHeight =
+                std::max(
+                    0.0f,
+                    available.y - footerHeight
+                );
+
+            // ==================================
+            // Constrain both width and height
+            // ==================================
+
+            const float imageWidth =
+                std::min(
+                    maxWidth,
+                    maxHeight * aspectRatio
+                );
+
+            const float imageHeight =
+                imageWidth / aspectRatio;
+
+            // ==================================
+            // Only display when sufficient space
+            // is available.
+            // ==================================
+
+            if (imageWidth >= 32.0f &&
+                imageHeight >= 24.0f) {
+
+                // ==============================
+                // Horizontally center the image
+                // ==============================
+
+                const float horizontalOffset =
+                    std::max(
+                        0.0f,
+                        (maxWidth - imageWidth) * 0.5f
+                    );
+
+                ImGui::SetCursorPosX(
+                    ImGui::GetCursorPosX() +
+                    horizontalOffset
+                );
+
+                // ==============================
+                // Display the offscreen texture
+                // ==============================
+
+                ImGui::Image(
+                    static_cast<ImTextureID>(
+                        lidar_view_texture_
+                    ),
+
+                    ImVec2(
+                        imageWidth,
+                        imageHeight
+                    )
+                );
+
+                // ==============================
+                // Interactive mouse controls
+                // ==============================
+
+                if (ImGui::IsItemHovered()) {
+
+                    const auto& io =
+                        ImGui::GetIO();
+
+                    // ==========================
+                    // Left mouse drag: orbit
+                    // ==========================
+
+                    if (ImGui::IsMouseDragging(
+                            ImGuiMouseButton_Left)) {
+
+                        lidar_view_azimuth_ -=
+                            io.MouseDelta.x * 0.4f;
+
+                        lidar_view_elevation_ =
+                            std::clamp(
+                                lidar_view_elevation_ -
+                                    io.MouseDelta.y * 0.4f,
+                                -89.0f,
+                                -5.0f
+                            );
+
+                        // Normalize azimuth.
+
+                        while (
+                            lidar_view_azimuth_ > 180.0f) {
+
+                            lidar_view_azimuth_ -= 360.0f;
+                        }
+
+                        while (
+                            lidar_view_azimuth_ < -180.0f) {
+
+                            lidar_view_azimuth_ += 360.0f;
+                        }
+                    }
+
+                    // ==========================
+                    // Mouse wheel: camera zoom
+                    // ==========================
+
+                    if (io.MouseWheel != 0.0f) {
+
+                        lidar_view_distance_ =
+                            std::clamp(
+                                lidar_view_distance_ *
+                                    std::pow(
+                                        0.9f,
+                                        io.MouseWheel
+                                    ),
+                                5.0f,
+                                200.0f
+                            );
+                    }
+                }
+
+            } else {
+
+                ImGui::TextDisabled(
+                    "Resize the panel to display "
+                    "the point cloud."
+                );
+            }
+
+        } else if (!visualizationEnabled) {
+
+            // ==================================
+            // Visualization disabled
+            // ==================================
+
+            ImGui::TextColored(
+                ImVec4(
+                    1.0f,
+                    0.6f,
+                    0.2f,
+                    1.0f
+                ),
+
+                "LiDAR visualization disabled."
+            );
+
+        } else {
+
+            // ==================================
+            // Wait for valid scan
+            // ==================================
+
+            ImGui::TextUnformatted(
+                "Waiting for LiDAR visualization..."
+            );
+        }
+
+        ImGui::Separator();
+
+        // ======================================
+        // Footer information
+        // ======================================
+
+        ImGui::TextWrapped(
+            "Left mouse drag: Rotate | "
+            "Mouse wheel: Zoom"
+        );
+
+        ImGui::TextDisabled(
+            "Sensor-only view."
+        );
+
+        ImGui::TextDisabled(
+            "Offscreen rendering rate limited."
+        );
+    }
+
+    ImGui::End();
+}
 
 void App::Render() {
   const float width = window_->GetWidth();
@@ -560,6 +2105,8 @@ void App::Render() {
     views[0].render_target = target;
     views[1].render_target = target;
   }
+
+  UpdateLiDARVisualization();
 
   renderer_->Render(views);
 
@@ -794,12 +2341,167 @@ void App::OnModelLoaded(std::string_view filename, ModelKind model_kind) {
 }
 
 void App::InitModelScene() {
-  // Ensure all entities in the scene are removed before populating it again.
+
+  // ==========================================
+  // Release previous LiDAR resources
+  // ==========================================
+
+  lidar_renderer_.reset();
+
+  lidar_view_renderer_.reset();
+  if (renderer_) {
+
+    mjrfScene* previousScene =
+        renderer_->GetScene("studio");
+
+    if (previousScene) {
+
+        mujoco::SceneView::downcast(
+            previousScene
+        )->UnloadGLBWorld();
+    }
+}
+
   model_scene_.reset();
+
   if (has_model()) {
-    mjrfContext* ctx = renderer_->GetContext();
-    mjrfScene* scene = renderer_->GetScene("studio");
-    model_scene_ = std::make_unique<ModelScene>(ctx, scene, model(), DrawTextAt);
+
+    // ========================================
+    // Existing MuJoCo world scene
+    // ========================================
+
+    mjrfContext* ctx =
+        renderer_->GetContext();
+
+    mjrfScene* scene =
+        renderer_->GetScene("studio");
+
+    model_scene_ =
+        std::make_unique<ModelScene>(
+            ctx,
+            scene,
+            model(),
+            DrawTextAt
+        );
+
+    // ========================================
+    // Native GLB environment integration
+    // ========================================
+
+    if (scene) {
+
+        auto* sceneView =
+            mujoco::SceneView::downcast(scene);
+
+        // Remove any previously loaded GLB world.
+        sceneView->UnloadGLBWorld();
+
+        const char* glbPath =
+            std::getenv("F1_GLB_WORLD");
+
+        if (glbPath && glbPath[0] != '\0') {
+
+            std::printf(
+                "[F1 WORLD] Loading native GLB environment\n"
+            );
+
+            if (sceneView->LoadGLBWorld(glbPath)) {
+
+                std::printf(
+                    "[F1 WORLD] GLB environment loaded\n"
+                );
+
+                std::printf(
+                    "[F1 WORLD] Total entities: %zu\n",
+                    sceneView->GetGLBEntityCount()
+                );
+
+            } else {
+
+                std::fprintf(
+                    stderr,
+                    "[F1 WORLD] GLB environment loading failed\n"
+                );
+            }
+        }
+    }
+
+    // ========================================
+    // Detect LiDAR mounting site
+    // ========================================
+
+    const int lidarSiteId = mj_name2id(
+        model(),
+        mjOBJ_SITE,
+        "lidar_link"
+    );
+
+    if (lidarSiteId >= 0) {
+
+      constexpr std::size_t maxLiDARPoints =
+          32768;
+
+      // ======================================
+      // Renderer 1: World + LiDAR overlay
+      // ======================================
+
+      const bool initialized =
+          lidar_renderer_.initialize(
+              ctx,
+              scene,
+              maxLiDARPoints
+          );
+
+      if (initialized) {
+
+        std::printf(
+            "[F1 LIDAR GPU] Renderer initialized "
+            "with capacity: %zu points\n",
+            maxLiDARPoints
+        );
+
+      } else {
+
+        std::fprintf(
+            stderr,
+            "[F1 LIDAR GPU] Renderer "
+            "initialization failed\n"
+        );
+      }
+
+      // ======================================
+      // Renderer 2: Independent LiDAR scene
+      // ======================================
+
+      mjrfScene* lidarScene =
+          renderer_->GetScene("lidar");
+
+      const bool lidarViewInitialized =
+          lidar_view_renderer_.initialize(
+              ctx,
+              lidarScene,
+              maxLiDARPoints
+          );
+
+      if (lidarViewInitialized) {
+
+        std::printf(
+            "[F1 LIDAR VIEW] Independent scene "
+            "initialized with capacity: %zu points\n",
+            maxLiDARPoints
+        );
+
+      } else {
+
+        std::fprintf(
+            stderr,
+            "[F1 LIDAR VIEW] Independent scene "
+            "initialization failed\n"
+        );
+      }
+
+      std::fflush(stdout);
+    }
   }
 }
 
@@ -1270,7 +2972,13 @@ void App::BuildGui() {
                          workspace_rect.y + workspace_rect.w - chart_size.y);
 
   MainMenuGui();
+  
+  // Independent perspective visualization.
+  DrawLiDARViewGui();
 
+  // Independent Bird's-Eye View.
+  DrawLiDARBEVGui();  
+  
   if (tmp_.toolbar) {
     if (ImGui::Begin("ToolBar")) {
       ToolBarGui();

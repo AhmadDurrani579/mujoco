@@ -28,6 +28,8 @@ target_sources(${MUJOCO_FILAMENT_TARGET_NAME}
         core/color_grading_options.h
         core/filament_context.cc
         core/filament_context.h
+        core/gltf_world_loader.cc
+        core/gltf_world_loader.h
         core/filament_platform_factory.cc
         core/filament_platform_factory.h
         core/imgui_editor.h
@@ -86,6 +88,8 @@ target_link_libraries(${MUJOCO_FILAMENT_TARGET_NAME}
     filament
     image       # provided by filament
     ktxreader   # provided by filament
+    gltfio
+    filamat
 )
 
 add_library(mujoco::filament ALIAS ${MUJOCO_FILAMENT_TARGET_NAME})

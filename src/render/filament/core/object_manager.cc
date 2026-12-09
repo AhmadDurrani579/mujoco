@@ -94,7 +94,8 @@ ObjectManager::ObjectManager(filament::Engine* engine) : engine_(engine) {
   materials_[kOutlineJumpFlood] =
       LoadMaterial(engine, "outline_jumpflood.filamat");
   materials_[kHaze] = LoadMaterial(engine, "haze.filamat");
-
+ materials_[kUnlitLidar] =
+    LoadMaterial(engine, "unlit_lidar.filamat");
   static uint8_t black_rgb[3] = {0, 0, 0};
   static uint8_t white_rgb[3] = {255, 255, 255};
   static uint8_t normal_data[3] = {128, 128, 255};

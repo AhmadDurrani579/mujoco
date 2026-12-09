@@ -1,0 +1,46 @@
+material {
+    name : unlit_lidar,
+
+    requires : [
+        color
+    ],
+
+    parameters : [
+        {
+            type : float,
+            name : PointSize
+        }
+    ],
+
+    shadingModel : unlit,
+
+    culling : none,
+
+    depthCulling : true,
+
+    depthWrite : true,
+
+    blending : opaque
+}
+
+vertex {
+    void materialVertex(
+        inout MaterialVertexInputs material) {
+
+        gl_PointSize = clamp(
+            materialParams.PointSize,
+            1.0,
+            5.0
+        );
+    }
+}
+
+fragment {
+    void material(
+        inout MaterialInputs material) {
+
+        prepareMaterial(material);
+
+        material.baseColor = getColor();
+    }
+}

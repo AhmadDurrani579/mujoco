@@ -118,6 +118,17 @@ static MaterialManager::MaterialKey BuildMaterialKey(
 
 MaterialManager::MaterialType MaterialManager::GetMaterialType(
     const mjrfMaterial& material, const Mesh* mesh) {
+   
+    // F1 LiDAR point-cloud material.
+  if (mesh &&
+      mesh->GetPrimitiveType() ==
+          filament::RenderableManager::PrimitiveType::POINTS &&
+      mesh->HasVertexAttribute(
+          mjVERTEX_ATTRIBUTE_USAGE_COLOR)) {
+
+    return ObjectManager::kUnlitLidar;
+  }
+
   if (material.haze_ratio >= 0) {
     return ObjectManager::kHaze;
   } else if (material.decor) {
@@ -269,6 +280,21 @@ void MaterialManager::UpdateMaterialInstance(
   }
 
   const filament::Material* fmaterial = instance->getMaterial();
+
+  // Runtime LiDAR point size.
+  if (fmaterial->hasParameter("PointSize")) {
+
+    const float point_size =
+        material.point_size > 0.0f
+            ? material.point_size
+            : 2.0f;
+
+    instance->setParameter(
+        "PointSize",
+        point_size
+    );
+  }
+
   if (fmaterial->hasParameter("BaseColorFactor")) {
     instance->setParameter("BaseColorFactor", base_color_type_,
                            ReadFloat4(material.color));

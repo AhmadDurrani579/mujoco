@@ -583,6 +583,9 @@ typedef struct mjrfMaterial_ {
   float reflection_normal[3];      // mirror normal, gates reflection to front face (internal)
   float reflection_view_proj[16];  // main camera view-proj for reflection UV mapping (internal)
   float haze_ratio;                // horizon haze ratio [0, 1]; disabled if < 0 (internal)
+
+  // LiDAR point diameter in raster pixels.
+  float point_size;
 } mjrfMaterial;
 
 // Initializes the mjrfMaterial to default values.

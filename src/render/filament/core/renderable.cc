@@ -467,6 +467,15 @@ void Renderable::SetMaterialInstance(MaterialManager::MaterialKey key) {
   }
 }
 
+// ==============================================
+// Release the currently bound material instance
+// ==============================================
+
+void Renderable::ReleaseMaterialBinding() {
+
+  SetMaterialInstance(0);
+}
+
 std::uint8_t Renderable::SetLayerMask(std::uint8_t mask) {
   std::uint8_t prev = layer_mask_;
   if (mask != layer_mask_) {

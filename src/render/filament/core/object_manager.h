@@ -66,6 +66,7 @@ class ObjectManager {
     kOutlineFlatten,
     kOutlineJumpFlood,
     kHaze,
+    kUnlitLidar,
     kNumMaterials,
   };
 

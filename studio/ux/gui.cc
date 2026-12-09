@@ -241,7 +241,7 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
   const float font_scale = ImGui::GetIO().FontGlobalScale;
 
   const float kOptionsRelWidth = 0.15f;
-  const float kInspectorRelWidth = 0.22f;
+  const float kInspectorRelWidth = 0.32f;
   const float kPropertiesRelHeight = 0.3f;
   const float kToolsBarHeight = show_toolbar ? 36.f * scale * font_scale : 0.0f;
   const float status_bar_height = show_status_bar ? kStatusBarHeight * scale * font_scale : 0.0f;
@@ -259,7 +259,8 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
       viewport->Size.x, viewport->Size.y - menu_bar_height - kToolsBarHeight - status_bar_height};
 
   ImGuiID root = ImGui::GetID("Root");
-  const bool first_time = (ImGui::DockBuilderGetNode(root) == nullptr);
+  const bool first_time =
+      (ImGui::DockBuilderGetNode(root) == nullptr);
 
   if (first_time) {
     ImGui::DockBuilderRemoveNode(root);
@@ -290,6 +291,14 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
     ImGui::DockBuilderDockWindow("Explorer", inspector);
     ImGui::DockBuilderDockWindow("Editor", inspector);
     ImGui::DockBuilderDockWindow("Inspector", inspector);
+
+    // F1 custom visualization and telemetry.
+    ImGui::DockBuilderDockWindow(
+        "LiDAR 3D World", inspector);
+
+    ImGui::DockBuilderDockWindow(
+        "F1 Telemetry", inspector);
+
     ImGui::DockBuilderDockWindow("Properties", properties);
     ImGui::DockBuilderDockWindow("Console", console);
     ImGui::DockBuilderDockWindow("Profiler", profiler);

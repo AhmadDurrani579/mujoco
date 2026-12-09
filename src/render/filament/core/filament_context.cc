@@ -179,11 +179,36 @@ mjrfFrameHandle FilamentContext::Render(
   }
 
   const mjrfFrameHandle frame = ++frame_counter_;
+
+  // ==============================================
+  // Complete rendering before releasing materials
+  // ==============================================
+
+  engine_->flushAndWait();
+
+  completed_frame_ = frame;
+
+  // ==============================================
+  // Release material bindings from submitted scenes
+  // ==============================================
+
+  for (auto& [scene, scene_requests] : scene_to_requests) {
+
+    SceneView::downcast(scene)
+        ->ReleaseMaterialBindings();
+  }
+
+  // ==============================================
+  // Notify completion of pixel readback
+  // ==============================================
+
   if (!read_requests.empty()) {
-    engine_->flushAndWait();
-    completed_frame_ = frame;
+
     if (read_requests[0].read_completed) {
-      read_requests[0].read_completed(read_requests[0].user_data);
+
+      read_requests[0].read_completed(
+          read_requests[0].user_data
+      );
     }
   }
 

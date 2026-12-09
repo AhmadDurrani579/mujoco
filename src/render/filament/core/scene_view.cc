@@ -211,6 +211,7 @@ SceneView::SceneView(ObjectManager* object_mgr, MaterialManager* material_mgr,
 }
 
 SceneView::~SceneView() {
+   UnloadGLBWorld();
   filament::Engine* engine = object_mgr_->GetEngine();
 
   outliner_.reset();
@@ -264,6 +265,55 @@ void SceneView::RemoveFromScene(Renderable* renderable) {
   }
 }
 
+bool SceneView::LoadGLBWorld(
+    const std::string& path) {
+
+  if (!scene_ || !GetEngine()) {
+    return false;
+  }
+
+  // Release any previously loaded environment.
+  UnloadGLBWorld();
+
+  auto loader =
+      std::make_unique<GLTFWorldLoader>(
+          GetEngine());
+
+  if (!loader->Load(path)) {
+    return false;
+  }
+
+  if (!loader->Attach(scene_)) {
+    return false;
+  }
+
+  gltf_world_loader_ = std::move(loader);
+
+  return true;
+}
+
+
+void SceneView::UnloadGLBWorld() {
+
+  gltf_world_loader_.reset();
+}
+
+
+bool SceneView::HasGLBWorld() const {
+
+  return gltf_world_loader_ &&
+         gltf_world_loader_->IsLoaded();
+}
+
+
+std::size_t SceneView::GetGLBEntityCount() const {
+
+  if (!gltf_world_loader_) {
+    return 0;
+  }
+
+  return gltf_world_loader_->GetEntityCount();
+}
 void SceneView::SetSkybox(const Texture* skybox_texture) {
   if (skybox_) {
     scene_->setSkybox(nullptr);
@@ -275,6 +325,17 @@ void SceneView::SetSkybox(const Texture* skybox_texture) {
     builder.environment(skybox_texture->GetFilamentTexture());
     skybox_ = builder.build(*GetEngine());
     scene_->setSkybox(skybox_);
+  }
+}
+// ==============================================
+// Release material bindings for the entire scene
+// ==============================================
+
+void SceneView::ReleaseMaterialBindings() {
+
+  for (Renderable* renderable : renderables_) {
+
+    renderable->ReleaseMaterialBinding();
   }
 }
 

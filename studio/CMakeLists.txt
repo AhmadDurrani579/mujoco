@@ -79,6 +79,8 @@ if(NOT WIN32)
   target_sources(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
       PRIVATE
           ux/object_launcher_plugin.cc
+        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo/src/integration/F1StudioPlugin.cpp"
+        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo/src/controllers/PurePursuit.cpp"
   )
 endif()
 
@@ -120,6 +122,12 @@ target_link_libraries(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
     implot
     mujoco::filament
     SDL2::SDL2-static
+)
+
+
+target_include_directories(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo/src"
 )
 
 add_library(mujoco::platform ALIAS ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME})
@@ -322,3 +330,100 @@ if(EMSCRIPTEN)
         -g
     )
 endif()
+
+
+# F1_MPC_STUDIO_INTEGRATION_BEGIN
+# Native C++ MPC integration for MuJoCo Studio.
+if(APPLE)
+    set(F1_PROJECT_ROOT
+        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo"
+    )
+
+    set(F1_CASADI_ROOT
+        "$ENV{HOME}/projects/casadi-install"
+    )
+
+    # F1_EKF_DEPENDENCIES
+    find_package(Eigen3 CONFIG REQUIRED)
+    find_package(yaml-cpp CONFIG REQUIRED)
+
+    # F1_LIDAR_PERCEPTION_DEPENDENCIES
+    find_package(PCL 1.15 CONFIG REQUIRED COMPONENTS
+        common
+        filters
+        sample_consensus
+        segmentation
+        search
+        kdtree
+    )
+
+    message(STATUS "F1 PCL version: ${PCL_VERSION}")
+    message(STATUS "F1 PCL libraries: ${PCL_LIBRARIES}")
+
+
+    find_library(F1_CASADI_LIBRARY
+        NAMES casadi
+        PATHS "${F1_CASADI_ROOT}/lib"
+        NO_DEFAULT_PATH
+        REQUIRED
+    )
+
+    target_sources(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME} PRIVATE
+        "${F1_PROJECT_ROOT}/src/controllers/MPCController.cpp"
+        "${F1_PROJECT_ROOT}/src/controllers/MPCOptimizer.cpp"
+        "${F1_PROJECT_ROOT}/src/controllers/MPCTrackReference.cpp"
+        "${F1_PROJECT_ROOT}/src/models/KinematicBicycleModel.cpp"
+        "${F1_PROJECT_ROOT}/src/controllers/DynamicMPCController.cpp"
+        "${F1_PROJECT_ROOT}/src/controllers/DynamicMPCOptimizer.cpp"
+        "${F1_PROJECT_ROOT}/src/models/DynamicBicycleModel.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/IMUSensor.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/VehicleGeometry.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/WheelEncoder.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/SteeringSensor.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/WheelEncoderRecorder.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/SensorManager.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/LiDARConfig.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/LiDARScanPattern.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/LiDARSensor.cpp"
+        "${F1_PROJECT_ROOT}/src/perception/PointCloudConverter.cpp"
+        "${F1_PROJECT_ROOT}/src/perception/ROIFilter.cpp"
+        "${F1_PROJECT_ROOT}/src/perception/VoxelFilter.cpp"
+        "${F1_PROJECT_ROOT}/src/perception/LiDARPerception.cpp"
+        "${F1_PROJECT_ROOT}/src/perception/GroundSegmenter.cpp"
+        "${F1_PROJECT_ROOT}/src/visualization/LiDARVisualizer.cpp"
+        "${F1_PROJECT_ROOT}/src/visualization/LiDARFilamentRenderer.cpp"
+        "${F1_PROJECT_ROOT}/src/sensors/IMURecorder.cpp"
+        "${F1_PROJECT_ROOT}/src/estimation/EKFConfig.cpp"
+        "${F1_PROJECT_ROOT}/src/estimation/ExtendedKalmanFilter.cpp"
+        "${F1_PROJECT_ROOT}/src/estimation/StateEstimator.cpp"
+    )
+     
+    target_include_directories(
+      ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+      PUBLIC
+      "${F1_PROJECT_ROOT}/src/sensors"
+      "${F1_PROJECT_ROOT}/src/visualization"
+      "${F1_PROJECT_ROOT}/src/perception"
+    )
+
+    target_include_directories(
+        ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+        SYSTEM PRIVATE
+        "${F1_CASADI_ROOT}/include"
+    )
+
+    target_link_libraries(
+        ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+        "${F1_CASADI_LIBRARY}"
+        Eigen3::Eigen
+        yaml-cpp::yaml-cpp
+        ${PCL_LIBRARIES}
+    )
+
+    set_property(
+        TARGET ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+        APPEND PROPERTY BUILD_RPATH
+        "${F1_CASADI_ROOT}/lib"
+    )
+endif()
+# F1_MPC_STUDIO_INTEGRATION_END

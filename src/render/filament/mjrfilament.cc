@@ -176,6 +176,8 @@ void mjrf_defaultMaterial(mjrfMaterial* material) {
   material->metallic = -1.0f;
   material->roughness = -1.0f;
   material->haze_ratio = -1.0f;
+
+  material->point_size = 2.0f;
 }
 
 void mjrf_defaultRenderableParams(mjrfRenderableParams* params) {

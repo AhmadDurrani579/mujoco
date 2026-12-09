@@ -147,6 +147,8 @@ class Renderable : public mjrfRenderable {
     return static_cast<const Renderable*>(renderable);
   }
 
+  // Release the currently bound material instance.
+  void ReleaseMaterialBinding();
  private:
   // For each render request in a batch, we may need to render the object
   // differently. However, we cannot change the material instance during the

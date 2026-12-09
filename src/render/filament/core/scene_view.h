@@ -18,7 +18,7 @@
 #include <memory>
 #include <span>
 #include <unordered_set>
-
+#include <string>
 #include <filament/Camera.h>
 #include <filament/ColorGrading.h>
 #include <filament/Engine.h>
@@ -36,6 +36,7 @@
 #include "render/filament/core/renderable.h"
 #include "render/filament/core/texture.h"
 #include "render/filament/core/types.h"
+#include "render/filament/core/gltf_world_loader.h"
 
 namespace mujoco {
 
@@ -59,7 +60,16 @@ class SceneView : public mjrfScene {
   void AddToScene(Renderable* renderable);
   void RemoveFromScene(Renderable* renderable);
   void SetSkybox(const Texture* skybox_texture);
+  void ReleaseMaterialBindings();
 
+  // Native GLB environment management.
+  bool LoadGLBWorld(const std::string& path);
+
+  void UnloadGLBWorld();
+
+  bool HasGLBWorld() const;
+
+  std::size_t GetGLBEntityCount() const;
   // Performs necessary preparations in order to render the given requests.
   // Assumes that the Render() function will be called the same number of times
   // and in the same order with the given requests.
@@ -106,6 +116,7 @@ class SceneView : public mjrfScene {
   ObjectManager* object_mgr_ = nullptr;
   MaterialManager* material_mgr_ = nullptr;
   filament::Scene* scene_ = nullptr;
+  std::unique_ptr<GLTFWorldLoader> gltf_world_loader_;
   filament::Camera* camera_ = nullptr;
   filament::ColorGrading* color_grading_ = nullptr;
   ColorGradingOptions color_grading_options_;

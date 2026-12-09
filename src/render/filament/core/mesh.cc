@@ -386,10 +386,30 @@ filament::VertexBuffer* Mesh::GetFilamentVertexBuffer() const {
   return vertex_buffer_;
 }
 
-filament::RenderableManager::PrimitiveType Mesh::GetPrimitiveType() const {
-  return config_.primitive_type == mjMESH_PRIMITIVE_TYPE_TRIANGLES
-             ? filament::RenderableManager::PrimitiveType::TRIANGLES
-             : filament::RenderableManager::PrimitiveType::LINES;
+filament::RenderableManager::PrimitiveType
+Mesh::GetPrimitiveType() const
+{
+    using PrimitiveType =
+        filament::RenderableManager::PrimitiveType;
+
+    switch (config_.primitive_type) {
+
+        case mjMESH_PRIMITIVE_TYPE_TRIANGLES:
+
+            return PrimitiveType::TRIANGLES;
+
+        case mjMESH_PRIMITIVE_TYPE_LINES:
+
+            return PrimitiveType::LINES;
+
+        case mjMESH_PRIMITIVE_TYPE_POINTS:
+
+            return PrimitiveType::POINTS;
+
+        default:
+
+            return PrimitiveType::LINES;
+    }
 }
 
 bool Mesh::HasVertexAttribute(mjrVertexAttributeUsage attrib) const {

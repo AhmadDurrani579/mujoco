@@ -30,10 +30,11 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
-
+#include <cstdint>
 #include <mujoco/mujoco.h>
 #include "render/filament/support/imgui_bridge.h"
 #include "render/filament/support/renderer.h"
+#include "LiDARFilamentRenderer.h"
 #include "studio/hal/graphics_mode.h"
 #include "studio/hal/window.h"
 #include "studio/render/model_scene.h"
@@ -293,6 +294,7 @@ class App {
   void DataInspectorGui();
   void SpecExplorerGui();
   void SpecEditorGui();
+  void UpdateLiDARVisualization();
 
   mjSpec* spec() { return model_holder_->spec(); }
   mjModel* model() { return model_holder_->model(); }
@@ -308,6 +310,114 @@ class App {
   std::unique_ptr<ModelHolder> model_holder_;
   std::unique_ptr<ModelScene> model_scene_;
   std::unique_ptr<ImguiBridge> imgui_bridge_;
+  // F1 LiDAR GPU visualization.
+  LiDARFilamentRenderer lidar_renderer_;
+  // Independent LiDAR-only visualization.
+  LiDARFilamentRenderer lidar_view_renderer_;
+
+  // Independent LiDAR render target.
+  Renderer::RenderTargetHandle lidar_view_target_ =
+      Renderer::kInvalidRenderTarget;
+
+  // LiDAR visualization resolution.
+  static constexpr int kLiDARViewWidth = 640;
+  static constexpr int kLiDARViewHeight = 480;
+
+  // LiDAR-only visualization window.
+  bool lidar_view_visible_ = true;
+
+  // ImGui texture handle.
+  std::uintptr_t lidar_view_texture_ = 0;
+
+  // Independent visualization camera.
+  float lidar_view_azimuth_ = 135.0f;
+  float lidar_view_elevation_ = -30.0f;
+  float lidar_view_distance_ = 60.0f;
+
+  // Independent visualization functions.
+  void RenderLiDARView();
+  void DrawLiDARViewGui();
+
+
+  // ==============================================
+  // LiDAR visualization performance configuration
+  // ==============================================
+
+  using LiDARRenderClock = std::chrono::steady_clock;
+
+  // Maximum offscreen refresh rate.
+  static constexpr double kLiDARRenderFrequency = 5.0;
+
+  // Minimum time between rendering submissions.
+  static constexpr double kLiDARRenderInterval =
+      1.0 / kLiDARRenderFrequency;
+
+  // Last perspective image rendering time.
+  LiDARRenderClock::time_point lidar_view_last_render_{};
+
+  // Last BEV image rendering time.
+  LiDARRenderClock::time_point lidar_bev_last_render_{};
+
+  // Rendering statistics.
+  double lidar_view_render_ms_ = 0.0;
+  double lidar_bev_render_ms_ = 0.0;
+
+  std::uint64_t lidar_view_render_count_ = 0;
+  std::uint64_t lidar_bev_render_count_ = 0;
+
+  // Check whether a new image can be rendered.
+  bool ShouldRenderLiDAR(
+      LiDARRenderClock::time_point lastRender
+  ) const;
+
+  // ==============================================
+  // LiDAR Bird's-Eye View
+  // ==============================================
+
+  // Independent BEV render target.
+  Renderer::RenderTargetHandle lidar_bev_target_ =
+      Renderer::kInvalidRenderTarget;
+
+  // BEV texture resolution.
+  static constexpr int kLiDARBEVWidth = 512;
+  static constexpr int kLiDARBEVHeight = 512;
+
+  // ImGui texture.
+  std::uintptr_t lidar_bev_texture_ = 0;
+
+  // Window visibility.
+  bool lidar_bev_visible_ = false;
+
+  // Distance from centre to image boundary.
+  float lidar_bev_range_ = 50.0f;
+
+  float lidar_bev_rendered_range_ = 50.0f;
+
+  // Display controls.
+  bool lidar_bev_show_grid_ = true;
+  bool lidar_bev_show_vehicle_ = true;
+
+  // BEV rendering functions.
+  std::uint64_t lidar_view_rendered_sequence_ = 0;
+
+  double lidar_view_rendered_timestamp_ = -1.0;
+
+  float lidar_view_rendered_azimuth_ = 0.0f;
+
+  float lidar_view_rendered_elevation_ = 0.0f;
+
+  float lidar_view_rendered_distance_ = 0.0f;
+
+  std::uint64_t lidar_bev_rendered_sequence_ = 0;
+
+  double lidar_bev_rendered_timestamp_ = -1.0;
+
+  bool LiDARViewNeedsRender() const;
+
+  bool LiDARBEVNeedsRender() const;
+
+  void RenderLiDARBEV();
+  void DrawLiDARBEVGui();
 
   mutable std::mutex physics_mutex_;
 #ifndef __EMSCRIPTEN__
