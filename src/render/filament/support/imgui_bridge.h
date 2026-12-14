@@ -44,6 +44,14 @@ class ImguiBridge {
   uintptr_t UploadImage(uintptr_t tex_id, std::span<const std::byte> pixels,
                         int width, int height);
 
+  // Registers a borrowed GPU texture.
+  // Ownership remains with its original render target.
+  uintptr_t RegisterExternalTexture(
+      uintptr_t tex_id, mjrfTexture* texture);
+
+  // Removes a borrowed texture reference without destroying it.
+  void UnregisterExternalTexture(uintptr_t tex_id);
+
   ImguiBridge(const ImguiBridge&) = delete;
   ImguiBridge& operator=(const ImguiBridge&) = delete;
 
@@ -62,6 +70,9 @@ class ImguiBridge {
   std::vector<UniquePtr<mjrfRenderable>> renderables_;
   std::vector<UniquePtr<mjrfMesh>> meshes_;
   std::unordered_map<uintptr_t, UniquePtr<mjrfTexture>> textures_;
+  // Non-owning GPU texture references.
+  std::unordered_map<uintptr_t, mjrfTexture*> external_textures_;
+
   uintptr_t next_tex_id_ = 1;
 };
 }  // namespace mujoco

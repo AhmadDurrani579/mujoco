@@ -75,6 +75,9 @@ class Renderer {
   // Returns the pixels of the render target with the given handle.
   std::span<const std::byte> GetPixels(RenderTargetHandle handle);
 
+  mjrfTexture* GetRenderTargetColorTexture(
+      RenderTargetHandle handle);
+
   // Returns the render target with the given name, or kInvalidRenderTarget if
   // no such target exists.
   RenderTargetHandle GetRenderTargetHandle(std::string_view name) const;
@@ -101,6 +104,9 @@ class Renderer {
     mjrDrawMode draw_mode = mjDRAW_MODE_DEFAULT;
 
     // Whether to enable various rendering effects.
+    // F1_GPU_TEXTURE_RENDERING
+    bool readback = true;
+
     bool post_processing = true;
     bool reflections = true;
     bool shadows = true;

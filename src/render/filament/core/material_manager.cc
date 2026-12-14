@@ -118,11 +118,33 @@ static MaterialManager::MaterialKey BuildMaterialKey(
 
 MaterialManager::MaterialType MaterialManager::GetMaterialType(
     const mjrfMaterial& material, const Mesh* mesh) {
+
+  // F1_SOLID_GROUND_MATERIAL
+  //
+  // Explicit opt-in for the reconstructed ground.
+  // Existing Studio and world materials retain
+  // their original selection rules.
+
+  if (mesh &&
+      !material.decor &&
+      material.point_size == 4.9375f &&
+      mesh->GetPrimitiveType() ==
+          filament::RenderableManager::
+              PrimitiveType::TRIANGLES &&
+      mesh->HasVertexAttribute(
+          mjVERTEX_ATTRIBUTE_USAGE_COLOR)) {
+
+    return ObjectManager::kUnlitLidar;
+  }
+
+
    
     // F1 LiDAR point-cloud material.
   if (mesh &&
-      mesh->GetPrimitiveType() ==
-          filament::RenderableManager::PrimitiveType::POINTS &&
+      (mesh->GetPrimitiveType() ==
+          filament::RenderableManager::PrimitiveType::POINTS ||
+       mesh->GetPrimitiveType() ==
+          filament::RenderableManager::PrimitiveType::LINES) &&
       mesh->HasVertexAttribute(
           mjVERTEX_ATTRIBUTE_USAGE_COLOR)) {
 

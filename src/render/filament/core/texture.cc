@@ -147,6 +147,7 @@ Texture::Texture(filament::Engine* engine, const mjrfTextureConfig& config,
   filament::Texture::Usage usage = filament::Texture::Usage::DEFAULT;
   if (flags.color_attachment) {
     usage |= filament::Texture::Usage::COLOR_ATTACHMENT;
+    usage |= filament::Texture::Usage::SAMPLEABLE;
     usage |= filament::Texture::Usage::BLIT_SRC;
   } else if (flags.depth_attachment) {
     usage |= filament::Texture::Usage::DEPTH_ATTACHMENT;

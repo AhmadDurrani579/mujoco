@@ -63,6 +63,7 @@ uintptr_t ImguiBridge::UploadImage(uintptr_t tex_id,
     // the bpp validation below: a destruction request carries no pixel format.
     if (tex_id != 0) {
       textures_.erase(tex_id);
+      external_textures_.erase(tex_id);
     }
     return 0;
   }
@@ -74,6 +75,11 @@ uintptr_t ImguiBridge::UploadImage(uintptr_t tex_id,
         "Image size (%zu bytes) does not match %dx%d RGB or RGBA",
         pixels.size(), width, height);
   }
+  if (external_textures_.contains(tex_id)) {
+    mju_error("Cannot upload pixels into a borrowed GPU texture");
+    return 0;
+  }
+
   const int bpp = pixels.size() / (width * height);
 
   // Assign a new texture ID.
@@ -116,6 +122,31 @@ uintptr_t ImguiBridge::UploadImage(uintptr_t tex_id,
   mjrf_uploadTexture(texture, &texture_data);
   return tex_id;
 }
+
+uintptr_t ImguiBridge::RegisterExternalTexture(
+    uintptr_t tex_id, mjrfTexture* texture) {
+
+  if (!texture) {
+    return 0;
+  }
+
+  // Never overwrite an owned texture with a borrowed one.
+  if (tex_id != 0 && textures_.contains(tex_id)) {
+    return 0;
+  }
+
+  if (tex_id == 0) {
+    tex_id = next_tex_id_++;
+  }
+
+  external_textures_.insert_or_assign(tex_id, texture);
+  return tex_id;
+}
+
+void ImguiBridge::UnregisterExternalTexture(uintptr_t tex_id) {
+  external_textures_.erase(tex_id);
+}
+
 
 void ImguiBridge::CreateTexture(ImTextureData* data) {
   if (data->Format != ImTextureFormat_RGBA32) {
@@ -162,6 +193,13 @@ void ImguiBridge::DestroyTexture(ImTextureData* data) {
 }
 
 mjrfTexture* ImguiBridge::GetTexture(uintptr_t tex_id) const {
+
+  auto external = external_textures_.find(tex_id);
+
+  if (external != external_textures_.end()) {
+    return external->second;
+  }
+
   auto iter = textures_.find(tex_id);
   if (iter == textures_.end()) {
     return nullptr;

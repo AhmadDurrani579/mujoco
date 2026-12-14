@@ -330,12 +330,13 @@ class App {
   std::uintptr_t lidar_view_texture_ = 0;
 
   // Independent visualization camera.
-  float lidar_view_azimuth_ = 135.0f;
-  float lidar_view_elevation_ = -30.0f;
-  float lidar_view_distance_ = 60.0f;
+  float lidar_view_azimuth_ = 0.0f;
+  float lidar_view_elevation_ = -35.0f;
+  float lidar_view_distance_ = 35.0f;
 
   // Independent visualization functions.
   void RenderLiDARView();
+  std::optional<Renderer::View> pending_lidar_view_;
   void DrawLiDARViewGui();
 
 
@@ -346,7 +347,7 @@ class App {
   using LiDARRenderClock = std::chrono::steady_clock;
 
   // Maximum offscreen refresh rate.
-  static constexpr double kLiDARRenderFrequency = 5.0;
+  static constexpr double kLiDARRenderFrequency = 60.0;
 
   // Minimum time between rendering submissions.
   static constexpr double kLiDARRenderInterval =

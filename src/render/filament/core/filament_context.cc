@@ -144,15 +144,22 @@ mjrfFrameHandle FilamentContext::Render(
         scene_view->Render(renderer_, request);
       }
     } else {
-      if (read_requests.empty()) {
-        mju_error(
-            "Rendering to a render target without a read request is "
-            "pointless.");
+      // F1_OPTIONAL_TARGET_READBACK
+      // Allow GPU-only render targets.
+
+      const mjrfReadRequest* read_request = nullptr;
+
+      for (const auto& candidate : read_requests) {
+        if (candidate.target == request.target) {
+          read_request = &candidate;
+          break;
+        }
       }
 
-      const mjrfReadRequest& read_request = read_requests[0];
-      if (read_request.num_bytes == 0) {
-        mju_error("Output buffer size is zero.");
+      if (read_request &&
+          (read_request->num_bytes == 0 ||
+           read_request->output == nullptr)) {
+        mju_error("Invalid output buffer.");
       }
 
       if (!render_began) {
@@ -164,9 +171,16 @@ mjrfFrameHandle FilamentContext::Render(
       if (render_began) {
         SceneView* scene_view = SceneView::downcast(request.scene);
         scene_view->Render(renderer_, request);
-        RenderTarget* render_target = RenderTarget::downcast(request.target);
-        render_target->ReadColorPixels(renderer_, (uint8_t*)read_request.output,
-                                       read_request.num_bytes);
+        if (read_request) {
+          RenderTarget* render_target =
+              RenderTarget::downcast(request.target);
+
+          render_target->ReadColorPixels(
+              renderer_,
+              static_cast<uint8_t*>(read_request->output),
+              read_request->num_bytes
+          );
+        }
       }
     }
   }

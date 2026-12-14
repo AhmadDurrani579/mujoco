@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "render/filament/support/renderer.h"
+#include "render/filament/core/render_target.h"
+#include "render/filament/core/texture.h" 
 
 #include <algorithm>
 #include <cstddef>
@@ -143,6 +145,22 @@ Renderer::RenderTargetHandle Renderer::GetRenderTargetHandle(
   return it->second;
 }
 
+mjrfTexture* Renderer::GetRenderTargetColorTexture(
+    RenderTargetHandle handle) {
+
+  if (handle.id < 0 ||
+      handle.id >= static_cast<int>(targets_.size())) {
+    return nullptr;
+  }
+
+  auto* target = RenderTarget::downcast(
+      targets_[handle.id].get()
+  );
+
+  return target ? target->GetColorTexture() : nullptr;
+}
+
+
 void Renderer::Render(std::span<const View> views) {
   std::unordered_set<int> targets;
   std::vector<mjrfReadRequest> read_requests;
@@ -154,7 +172,9 @@ void Renderer::Render(std::span<const View> views) {
     RenderTargetHandle target = UpdateRenderRequest(request, view);
     if (target != kInvalidRenderTarget) {
       render_requests.push_back(request);
-      targets.insert(target.id);
+      if (view.readback) {
+        targets.insert(target.id);
+      }
     }
   }
 

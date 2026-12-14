@@ -172,7 +172,7 @@ App::App(Config config)
     render_flags_[i] = (mjRNDSTRING[i][1][0] == '1');
   }
   std::memset(&plugin_scene_, 0, sizeof(mjvScene));
-  mjv_makeScene(nullptr, &plugin_scene_, 2000);
+  mjv_makeScene(nullptr, &plugin_scene_, 10000);
 
   profiler_.Clear();
 
@@ -667,7 +667,8 @@ void App::UpdateLiDARVisualization()
 
         return;
     }
-
+  
+  #if 0
     // ==========================================
     // Renderer 1: World overlay
     // ==========================================
@@ -722,7 +723,7 @@ void App::UpdateLiDARVisualization()
             }
         }
     }
-
+  #endif
     // ==========================================
     // Renderer 2: Independent LiDAR scene
     // ==========================================
@@ -740,7 +741,16 @@ void App::UpdateLiDARVisualization()
             lidar_view_renderer_.timestamp();
 
         const bool updated =
-            lidar_view_renderer_.update(*snapshot);
+            lidar_view_renderer_.update(
+                *snapshot,
+                []() {
+                    const char* value =
+                        std::getenv("F1_LIDAR_CLUSTER_VIEW");
+
+                    return !(value &&
+                        std::strcmp(value, "1") == 0);
+                }()
+            );
 
         if (updated) {
 
@@ -933,8 +943,12 @@ void App::RenderLiDARView()
 
     // Current LiDAR position in world coordinates.
 
+    const mjtNum fallbackPosition[3] = {0, 0, 0};
+
     const mjtNum* sensorPosition =
-        data()->site_xpos + 3 * lidarSiteId;
+        IsHeadless(window_->GetGraphicsMode())
+            ? data()->site_xpos + 3 * lidarSiteId
+            : fallbackPosition;
 
     // ==========================================
     // Configure independent perspective camera
@@ -975,15 +989,19 @@ void App::RenderLiDARView()
         return;
     }
 
-    view.render_target =
-        lidar_view_target_;
+    view.render_target = lidar_view_target_;
 
-    view.camera =
-        mjv_camera2GLCamera(
-            model(),
-            data(),
-            &lidarCamera
-        );
+    // F1_LIDAR_DIRECT_GPU
+    view.readback = false;
+
+    if (IsHeadless(window_->GetGraphicsMode())) {
+        view.camera =
+            mjv_camera2GLCamera(
+                model(),
+                data(),
+                &lidarCamera
+            );
+    }
 
     // Force perspective projection.
 
@@ -1014,38 +1032,49 @@ void App::RenderLiDARView()
     // Render the independent LiDAR scene
     // ==========================================
 
-    Renderer::View views[1] = {
+    // F1_UNIFIED_LIDAR_RENDER
+    // Desktop: defer rendering until the main frame.
+    // Headless: preserve the existing separate submission.
 
-        view
-    };
-
-    renderer_->Render(views);
+    if (IsHeadless(window_->GetGraphicsMode())) {
+        Renderer::View views[1] = {view};
+        renderer_->Render(views);
+    } else {
+        pending_lidar_view_ = view;
+    }
 
     // ==========================================
     // Retrieve rendered RGB image
     // ==========================================
 
-    const auto pixels =
-        renderer_->GetPixels(
+    auto* gpuTexture =
+        renderer_->GetRenderTargetColorTexture(
             lidar_view_target_
         );
 
-    if (pixels.empty()) {
-
+    if (!gpuTexture) {
         return;
     }
 
-    // ==========================================
-    // Upload rendered image to ImGui texture
-    // ==========================================
-
-    lidar_view_texture_ =
-        imgui_bridge_->UploadImage(
+    const auto textureId =
+        imgui_bridge_->RegisterExternalTexture(
             lidar_view_texture_,
-            pixels,
-            kLiDARViewWidth,
-            kLiDARViewHeight
+            gpuTexture
         );
+
+    if (textureId == 0) {
+        return;
+    }
+
+    if (lidar_view_texture_ == 0) {
+        std::printf(
+            "[F1 LIDAR DIRECT GPU] "
+            "Texture registered successfully. "
+            "CPU pixel readback disabled.\n"
+        );
+    }
+
+    lidar_view_texture_ = textureId;
 
     // Record cached perspective image state.
     if (lidar_view_texture_ != 0) {
@@ -1840,7 +1869,7 @@ void App::DrawLiDARViewGui()
             lidar_view_renderer_.pointCount() > 0;
 
         // ======================================
-        // Event-driven rendering at maximum 5 Hz
+        // Event-driven rendering at configured frequency
         // ======================================
 
         if (hasValidScan &&
@@ -1848,22 +1877,12 @@ void App::DrawLiDARViewGui()
             ShouldRenderLiDAR(
                 lidar_view_last_render_)) {
 
-            const auto start =
-                LiDARRenderClock::now();
-
             RenderLiDARView();
 
-            const auto end =
+            lidar_view_last_render_ =
                 LiDARRenderClock::now();
 
-            lidar_view_render_ms_ =
-                std::chrono::duration<double, std::milli>(
-                    end - start
-                ).count();
 
-            lidar_view_last_render_ = end;
-
-            ++lidar_view_render_count_;
         }
 
         // ======================================
@@ -2091,6 +2110,93 @@ void App::Render() {
 
   if (model_scene_) {
     std::unique_lock<std::mutex> lock(physics_mutex_);
+
+    // F1_LIDAR_FRAME_SYNC
+    // Capture the LiDAR camera from the same physics
+    // state as the main racing scene.
+
+    if (pending_lidar_view_.has_value()) {
+      const int siteId = mj_name2id(
+          model(), mjOBJ_SITE, "lidar_link");
+
+      if (siteId >= 0) {
+        const mjtNum* position =
+            data()->site_xpos + 3 * siteId;
+
+        mjvCamera lidarCamera;
+        mjv_defaultCamera(&lidarCamera);
+
+        lidarCamera.type = mjCAMERA_FREE;
+
+        for (int i = 0; i < 3; ++i) {
+          lidarCamera.lookat[i] = position[i];
+        }
+
+        // F1_LIDAR_HEADING_CAMERA
+        //
+        // The existing physics lock already protects
+        // site position and orientation.
+
+        const mjtNum* rotation =
+            data()->site_xmat + 9 * siteId;
+
+        // F1_LIVE_EGO_FRAME_SYNC
+        //
+        // Existing physics lock protects both
+        // camera and vehicle pose. No additional
+        // lock is required.
+
+        lidar_view_renderer_.updateEgoPose(
+            position,
+            rotation
+        );
+
+
+        constexpr double radToDeg =
+            57.29577951308232;
+
+        const double headingDeg =
+            std::atan2(
+                rotation[3],
+                rotation[0]
+            ) * radToDeg;
+
+        // F1_LIDAR_FORWARD_LOOK
+
+        constexpr double lookAhead = 10.0;
+
+        const double headingRad =
+            std::atan2(rotation[3], rotation[0]);
+
+        lidarCamera.lookat[0] =
+            position[0] +
+            lookAhead * std::cos(headingRad);
+
+        lidarCamera.lookat[1] =
+            position[1] +
+            lookAhead * std::sin(headingRad);
+
+        lidarCamera.lookat[2] =
+            position[2] - 0.8;
+
+        lidarCamera.azimuth =
+            headingDeg + lidar_view_azimuth_;
+
+        lidarCamera.elevation =
+            lidar_view_elevation_;
+
+        lidarCamera.distance =
+            lidar_view_distance_;
+
+        pending_lidar_view_->camera =
+            mjv_camera2GLCamera(
+                model(), data(), &lidarCamera);
+
+        pending_lidar_view_->camera.orthographic =
+            false;
+      }
+    }
+
     model_scene_->Sync(model(), data(), viewport, &vis_options_, &perturb_, &camera_,
                        {plugin_scene_.geoms, static_cast<size_t>(plugin_scene_.ngeom)});
   }
@@ -2108,7 +2214,75 @@ void App::Render() {
 
   UpdateLiDARVisualization();
 
-  renderer_->Render(views);
+  const bool renderLidar =
+      pending_lidar_view_.has_value();
+
+  const auto renderStart =
+      LiDARRenderClock::now();
+
+  if (renderLidar) {
+    std::vector<Renderer::View> combined;
+    combined.reserve(3);
+
+    combined.push_back(*pending_lidar_view_);
+    combined.push_back(views[0]);
+    combined.push_back(views[1]);
+
+    renderer_->Render(combined);
+
+    pending_lidar_view_.reset();
+  } else {
+    renderer_->Render(views);
+  }
+
+  const auto renderEnd =
+      LiDARRenderClock::now();
+
+  if (renderLidar) {
+    ++lidar_view_render_count_;
+
+    // This measures the complete combined GPU
+    // submission, not the isolated LiDAR pass.
+
+    const double combinedMs =
+        std::chrono::duration<double, std::milli>(
+            renderEnd - renderStart
+        ).count();
+
+    static auto reportTime = renderStart;
+    static unsigned int frames = 0;
+    static double totalMs = 0.0;
+    static double maxMs = 0.0;
+
+    ++frames;
+    totalMs += combinedMs;
+
+    if (combinedMs > maxMs) {
+      maxMs = combinedMs;
+    }
+
+    const double elapsed =
+        std::chrono::duration<double>(
+            renderEnd - reportTime
+        ).count();
+
+    if (elapsed >= 2.0) {
+      std::printf(
+          "[F1 UNIFIED RENDER PERF] "
+          "fps=%.2f avg_combined=%.3f ms "
+          "max_combined=%.3f ms frames=%u\n",
+          frames / elapsed,
+          totalMs / frames,
+          maxMs,
+          frames
+      );
+
+      reportTime = renderEnd;
+      frames = 0;
+      totalMs = 0.0;
+      maxMs = 0.0;
+    }
+  }
 
   window_->EndFrame();
   window_->Present(renderer_->GetPixels(target));
@@ -2317,6 +2491,19 @@ void App::OnModelLoaded(std::string_view filename, ModelKind model_kind) {
       mjv_defaultFreeCamera(model, &camera_);
     }
   }
+
+  // F1 startup camera: follow the vehicle automatically.
+  // Preserve user-selected camera when reloading a model.
+  if (!preserve_camera_on_load_) {
+    const int chase_camera_id =
+        mj_name2id(model, mjOBJ_CAMERA, "yas_marina_chase");
+
+    if (chase_camera_id >= 0) {
+      tmp_.camera_idx =
+          SetCamera(model, &camera_, chase_camera_id);
+    }
+  }
+
   preserve_camera_on_load_ = false;
 
   // Initialize the speed based on the model's default real-time setting.
