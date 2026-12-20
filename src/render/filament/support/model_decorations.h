@@ -33,7 +33,7 @@ namespace mujoco {
 class ModelDecorations {
  public:
   ModelDecorations(mjrfContext* ctx, mjrfScene* scene, const mjModel* model,
-                   int num_geoms = 2000);
+                   int num_geoms = 10000);
   ~ModelDecorations();
 
   // Function for drawing text at a given position in clip space.

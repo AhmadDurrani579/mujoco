@@ -67,6 +67,7 @@
 #include "studio/ux/picture_gui.h"
 #include "studio/ux/plugin.h"
 #include "LiDARVisualizationBridge.h"
+#include "MPCPredictionBridge.h"
 #include "render/filament/core/scene_view.h"
 namespace mujoco::studio {
 
@@ -468,6 +469,7 @@ void App::ResetPhysics() {
   // ==========================================
 
   LiDARVisualizationBridge::instance().clear();
+  MPCPredictionBridge::instance().clear();
 
   // Hide the previous GPU point cloud and
   // invalidate its sequence and timestamp.
@@ -2102,6 +2104,15 @@ void App::DrawLiDARViewGui()
 }
 
 void App::Render() {
+
+  // F1_MPC_PREDICTION_RENDER
+
+  MPCPredictionSnapshot mpcPrediction{};
+
+  double mpcPredictionTime = 0.0;
+
+  bool mpcPredictionAvailable = false;
+
   const float width = window_->GetWidth();
   const float height = window_->GetHeight();
   const float scale = window_->GetScale();
@@ -2197,6 +2208,21 @@ void App::Render() {
       }
     }
 
+    // Capture prediction under the existing
+    // physics lock. No new lock is introduced.
+
+    if (has_model() && has_data()) {
+
+        mpcPrediction =
+            MPCPredictionBridge::instance().latest();
+
+        mpcPredictionTime =
+            static_cast<double>(data()->time);
+
+        mpcPredictionAvailable =
+            mpcPrediction.isFresh(mpcPredictionTime);
+    }
+
     model_scene_->Sync(model(), data(), viewport, &vis_options_, &perturb_, &camera_,
                        {plugin_scene_.geoms, static_cast<size_t>(plugin_scene_.ngeom)});
   }
@@ -2213,6 +2239,27 @@ void App::Render() {
   }
 
   UpdateLiDARVisualization();
+
+  // Update independent MPC trajectory geometry.
+  // The copied snapshot remains safe outside
+  // the existing physics lock.
+
+  if (false &&
+    mpcPredictionAvailable &&
+    lidar_view_renderer_.isEnabled()) {
+
+      if (!lidar_view_renderer_.updateMPCPrediction(
+              mpcPrediction,
+              mpcPredictionTime,
+              0.0)) {
+
+          lidar_view_renderer_.hideMPCPrediction();
+      }
+
+  } else {
+
+      lidar_view_renderer_.hideMPCPrediction();
+  }
 
   const bool renderLidar =
       pending_lidar_view_.has_value();
