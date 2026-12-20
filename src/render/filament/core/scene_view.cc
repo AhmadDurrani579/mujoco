@@ -210,9 +210,62 @@ SceneView::SceneView(ObjectManager* object_mgr, MaterialManager* material_mgr,
   AddToScene(haze_.get());
 }
 
+void SceneView::EnsureSensorView() {
+
+  if (sensor_view_) {
+    return;
+  }
+
+  filament::Engine* engine =
+      object_mgr_->GetEngine();
+
+  sensor_camera_ =
+      engine->createCamera(
+          utils::EntityManager::get().create()
+      );
+
+  sensor_view_ = engine->createView();
+
+  // Share existing world geometry and materials.
+
+  sensor_view_->setScene(scene_);
+
+  // Independent camera state.
+
+  sensor_view_->setCamera(sensor_camera_);
+
+  sensor_view_->setVisibleLayers(
+      0xff,
+      kLayerMask_All
+  );
+
+  // Lightweight perception rendering defaults.
+
+  sensor_view_->setShadowingEnabled(false);
+
+  sensor_view_->setPostProcessingEnabled(false);
+
+  sensor_view_->setMultiSampleAntiAliasingOptions(
+      {.enabled = false}
+  );
+}
+
 SceneView::~SceneView() {
    UnloadGLBWorld();
   filament::Engine* engine = object_mgr_->GetEngine();
+
+  // Release independent sensor view resources.
+  if (sensor_view_) {
+    engine->destroy(sensor_view_);
+    sensor_view_ = nullptr;
+  }
+  if (sensor_camera_) {
+    const auto entity =
+        sensor_camera_->getEntity();
+    engine->destroyCameraComponent(entity);
+    utils::EntityManager::get().destroy(entity);
+    sensor_camera_ = nullptr;
+  }
 
   outliner_.reset();
   if (skybox_) {
@@ -340,12 +393,32 @@ void SceneView::ReleaseMaterialBindings() {
 }
 
 void SceneView::PrepareToRender(std::span<const mjrfRenderRequest*> requests) {
+  bool hasWindowView = false;
+  bool hasOffscreenView = false;
   for (const mjrfRenderRequest* request : requests) {
     if (request->scene != this) {
-      mju_error("Invalid scene for SceneView::PrepareToRender.");
+      mju_error(
+          "Invalid scene for SceneView::PrepareToRender."
+      );
+    }
+    if (request->draw_mode == mjDRAW_MODE_DEFAULT) {
+      if (request->target == nullptr) {
+        hasWindowView = true;
+      } else {
+        hasOffscreenView = true;
+      }
     }
   }
 
+  // Use independent camera state only when normal
+  // window and offscreen views share this scene.
+
+  independent_sensor_view_active_ =
+      hasWindowView && hasOffscreenView;
+
+  if (independent_sensor_view_active_) {
+    EnsureSensorView();
+  }
   bool has_selected = false;
   reflection_mgr_->ClearRenderables();
   for (Renderable* renderable : renderables_) {
@@ -372,7 +445,19 @@ void SceneView::Render(filament::Renderer* renderer,
 
   filament::Viewport viewport(request.viewport.left, request.viewport.bottom,
                               request.viewport.width, request.viewport.height);
-  filament::View* view = main_view_;
+  const bool useSensorView =
+    independent_sensor_view_active_ &&
+    request.target != nullptr &&
+    request.draw_mode == mjDRAW_MODE_DEFAULT &&
+    sensor_view_ != nullptr &&
+    sensor_camera_ != nullptr;
+
+  filament::View* view =
+      useSensorView ? sensor_view_ : main_view_;
+
+  filament::Camera* activeCamera =
+      useSensorView ? sensor_camera_ : camera_;
+
   if (request.draw_mode == mjDRAW_MODE_DEPTH ||
       request.draw_mode == mjDRAW_MODE_SEGMENTATION_BY_ID ||
       request.draw_mode == mjDRAW_MODE_SEGMENTATION_BY_COLOR) {
@@ -392,9 +477,11 @@ void SceneView::Render(filament::Renderer* renderer,
     view->setMultiSampleAntiAliasingOptions({.enabled = false});
   }
 
-  SetupCamera(request, camera_);
-  camera_->setFocusDistance(focus_distance_);
+  SetupCamera(request, activeCamera);
 
+  activeCamera->setFocusDistance(
+      focus_distance_
+  );
   // Aim the headlight along this request's camera. Filament re-gathers the
   // scene's lights for each render() call, so requests batched into one frame
   // each see their own headlight.
@@ -453,10 +540,14 @@ void SceneView::Render(filament::Renderer* renderer,
     haze_->SetSize(float3{horizon, horizon, haze_elevation});
   }
 
-  main_view_->setVisibleLayers(
+  filament::View* colorView =
+    useSensorView ? sensor_view_ : main_view_;
+
+  colorView->setVisibleLayers(
       kLayerMask_Skybox | kLayerMask_Haze,
       (show_skybox ? kLayerMask_Skybox : 0) |
-          (show_haze ? kLayerMask_Haze : 0));
+          (show_haze ? kLayerMask_Haze : 0)
+  );
   reflect_view_->setVisibleLayers(
       0xff, kLayerMask_Object | (show_skybox ? kLayerMask_Skybox : 0));
 
@@ -465,7 +556,11 @@ void SceneView::Render(filament::Renderer* renderer,
     Renderable* renderable =
         Renderable::downcast(reflection_mgr_->GetRenderable(i));
     const mat4 transform(renderable->GetTransform());
-    SetupReflectionCamera(transform, camera_, reflect_camera_);
+    SetupReflectionCamera(
+        transform,
+        activeCamera,
+        reflect_camera_
+    );
 
     // Hide reflective surface from its own reflection pass.
     std::uint8_t prev_layer_mask = renderable->SetLayerMask(kLayerMask_None);

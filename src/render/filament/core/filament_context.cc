@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
+#include <cstdio>
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
 #include <filament/IndirectLight.h>
@@ -119,75 +119,147 @@ mjrfFrameHandle FilamentContext::Render(
   }
   material_manager_->RemoveUnusedMaterials();
 
-  bool render_began = false;
-  mjrfRenderTarget* current_target = nullptr;
-  for (const mjrfRenderRequest& request : requests) {
-    if (request.target != current_target && render_began) {
-      renderer_->endFrame();
-      render_began = false;
-    }
-    current_target = request.target;
+  // F1_UNIFIED_CAMERA_FRAME
+  // Single frame lifecycle for mixed GPU-only targets.
 
-    if (current_target == nullptr) {
-      if (!read_requests.empty()) {
-        mju_error("Cannot read pixels from the window.");
-      }
+  bool hasWindow = false;
+  bool hasOffscreen = false;
 
-      if (!render_began) {
-        render_began = renderer_->beginFrame(window_swap_chain_);
-      }
-      if (!render_began) {
-        break;
-      }
-      if (render_began) {
-        SceneView* scene_view = SceneView::downcast(request.scene);
-        scene_view->Render(renderer_, request);
-      }
+  for (const auto& request : requests) {
+    if (request.target == nullptr) {
+      hasWindow = true;
     } else {
-      // F1_OPTIONAL_TARGET_READBACK
-      // Allow GPU-only render targets.
-
-      const mjrfReadRequest* read_request = nullptr;
-
-      for (const auto& candidate : read_requests) {
-        if (candidate.target == request.target) {
-          read_request = &candidate;
-          break;
-        }
-      }
-
-      if (read_request &&
-          (read_request->num_bytes == 0 ||
-           read_request->output == nullptr)) {
-        mju_error("Invalid output buffer.");
-      }
-
-      if (!render_began) {
-        render_began = renderer_->beginFrame(offscreen_swap_chain_);
-      }
-      if (!render_began) {
-        break;
-      }
-      if (render_began) {
-        SceneView* scene_view = SceneView::downcast(request.scene);
-        scene_view->Render(renderer_, request);
-        if (read_request) {
-          RenderTarget* render_target =
-              RenderTarget::downcast(request.target);
-
-          render_target->ReadColorPixels(
-              renderer_,
-              static_cast<uint8_t*>(read_request->output),
-              read_request->num_bytes
-          );
-        }
-      }
+      hasOffscreen = true;
     }
   }
 
-  if (render_began) {
-    renderer_->endFrame();
+  const bool unifiedCameraFrame =
+      hasWindow &&
+      hasOffscreen &&
+      read_requests.empty();
+
+  if (unifiedCameraFrame) {
+
+    if (renderer_->beginFrame(window_swap_chain_)) {
+
+      // Render offscreen LiDAR and camera textures.
+
+      for (const auto& request : requests) {
+        if (request.target != nullptr) {
+          SceneView::downcast(request.scene)
+              ->Render(renderer_, request);
+        }
+      }
+
+      // Render the main window and Studio UI.
+
+      for (const auto& request : requests) {
+        if (request.target == nullptr) {
+          SceneView::downcast(request.scene)
+              ->Render(renderer_, request);
+        }
+      }
+
+      renderer_->endFrame();
+
+    } else {
+      std::fprintf(
+          stderr,
+          "[F1 FRAME SKIP] target=unified\n"
+      );
+    }
+
+  } else {
+
+    bool render_began = false;
+    mjrfRenderTarget* current_target = nullptr;
+    for (const mjrfRenderRequest& request : requests) {
+      if (request.target != current_target && render_began) {
+        renderer_->endFrame();
+        render_began = false;
+      }
+      current_target = request.target;
+
+      if (current_target == nullptr) {
+        if (!read_requests.empty()) {
+          mju_error("Cannot read pixels from the window.");
+        }
+
+        if (!render_began) {
+
+            render_began =
+                renderer_->beginFrame(window_swap_chain_);
+        }
+
+        if (!render_began) {
+
+            std::fprintf(
+                stderr,
+                "[F1 FRAME SKIP] target=window\n"
+            );
+
+            break;
+        }
+
+        if (render_began) {
+          SceneView* scene_view = SceneView::downcast(request.scene);
+          scene_view->Render(renderer_, request);
+        }
+      } else {
+        // F1_OPTIONAL_TARGET_READBACK
+        // Allow GPU-only render targets.
+
+        const mjrfReadRequest* read_request = nullptr;
+
+        for (const auto& candidate : read_requests) {
+          if (candidate.target == request.target) {
+            read_request = &candidate;
+            break;
+          }
+        }
+
+        if (read_request &&
+            (read_request->num_bytes == 0 ||
+             read_request->output == nullptr)) {
+          mju_error("Invalid output buffer.");
+        }
+        if (!render_began) {
+            render_began =
+                renderer_->beginFrame(offscreen_swap_chain_);
+        }
+        if (!render_began) {
+            std::fprintf(
+                stderr,
+                "[F1 FRAME SKIP] target=offscreen\n"
+            );
+
+            // Skip this offscreen request without preventing
+            // subsequent main window rendering.
+            continue;
+        }
+
+        if (render_began) {
+          SceneView* scene_view = SceneView::downcast(request.scene);
+          scene_view->Render(renderer_, request);
+          if (read_request) {
+            RenderTarget* render_target =
+                RenderTarget::downcast(request.target);
+
+            render_target->ReadColorPixels(
+                renderer_,
+                static_cast<uint8_t*>(read_request->output),
+                read_request->num_bytes
+            );
+          }
+        }
+      }
+    }
+
+    if (render_began) {
+      renderer_->endFrame();
+    }
   }
+
   if constexpr (!UTILS_HAS_THREADING) {
     engine_->execute();
   }

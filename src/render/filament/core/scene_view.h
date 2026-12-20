@@ -123,6 +123,23 @@ class SceneView : public mjrfScene {
   filament::View* main_view_;
   filament::View* depth_segment_view_;
 
+  // Independent offscreen sensor rendering.
+  // Shares the existing scene geometry and materials,
+  // but owns its own view and camera state.
+
+  filament::View* sensor_view_ = nullptr;
+
+  filament::Camera* sensor_camera_ = nullptr;
+
+  // Enabled when a normal window view and an
+  // offscreen view share this scene in one submission.
+
+  bool independent_sensor_view_active_ = false;
+
+  // Lazily initialize persistent sensor resources.
+
+  void EnsureSensorView();
+
   // Scene objects.
   std::unordered_set<Light*> lights_;
   // The headlight belongs to the render request, not to the scene, so it is

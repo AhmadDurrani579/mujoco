@@ -35,6 +35,7 @@
 #include "render/filament/support/imgui_bridge.h"
 #include "render/filament/support/renderer.h"
 #include "LiDARFilamentRenderer.h"
+#include "CameraFilamentRenderer.h"
 #include "studio/hal/graphics_mode.h"
 #include "studio/hal/window.h"
 #include "studio/render/model_scene.h"
@@ -314,6 +315,36 @@ class App {
   LiDARFilamentRenderer lidar_renderer_;
   // Independent LiDAR-only visualization.
   LiDARFilamentRenderer lidar_view_renderer_;
+  // ==============================================
+  // F1 RGB Camera Integration
+  // ==============================================
+
+  CameraSensor front_camera_sensor_;
+
+  CameraFilamentRenderer front_camera_renderer_;
+
+  CameraFrame front_camera_frame_;
+
+  std::vector<std::uint8_t>
+      front_camera_pixels_;
+
+  bool front_camera_enabled_ = false;
+
+  // Independent GPU camera acquisition scheduling.
+
+  double front_camera_next_gpu_time_ = -1.0;
+
+  double front_camera_last_gpu_time_ = -1.0;
+
+  std::uint64_t front_camera_gpu_frames_ = 0;
+
+  // Camera lifecycle
+
+  void InitializeFrontCamera();
+
+  void ResetFrontCamera();
+
+  void CaptureFrontCamera();
 
   // Independent LiDAR render target.
   Renderer::RenderTargetHandle lidar_view_target_ =

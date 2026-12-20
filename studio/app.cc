@@ -234,6 +234,7 @@ void App::SwitchGraphicsMode(int width, int height, GraphicsMode mode) {
 
   lidar_view_last_render_ = {};
   lidar_bev_last_render_ = {};
+  ResetFrontCamera();
 
   // Release LiDAR resources before destroying
   // the current Filament rendering context.
@@ -2103,237 +2104,824 @@ void App::DrawLiDARViewGui()
     ImGui::End();
 }
 
+
 void App::Render() {
 
-  // F1_MPC_PREDICTION_RENDER
+    // ========================================================
+    // MPC prediction snapshot
+    // ========================================================
 
-  MPCPredictionSnapshot mpcPrediction{};
+    MPCPredictionSnapshot mpcPrediction{};
 
-  double mpcPredictionTime = 0.0;
+    double mpcPredictionTime = 0.0;
 
-  bool mpcPredictionAvailable = false;
+    bool mpcPredictionAvailable = false;
 
-  const float width = window_->GetWidth();
-  const float height = window_->GetHeight();
-  const float scale = window_->GetScale();
-  const mjrRect viewport = {0, 0, static_cast<int>(width * scale),
-                            static_cast<int>(height * scale)};
+    // Optional RGB camera rendering request.
 
-  if (model_scene_) {
-    std::unique_lock<std::mutex> lock(physics_mutex_);
+    std::optional<Renderer::View> frontCameraView;
 
-    // F1_LIDAR_FRAME_SYNC
-    // Capture the LiDAR camera from the same physics
-    // state as the main racing scene.
+    // ========================================================
+    // Main viewport
+    // ========================================================
 
-    if (pending_lidar_view_.has_value()) {
-      const int siteId = mj_name2id(
-          model(), mjOBJ_SITE, "lidar_link");
+    const float width = window_->GetWidth();
+    const float height = window_->GetHeight();
+    const float scale = window_->GetScale();
 
-      if (siteId >= 0) {
-        const mjtNum* position =
-            data()->site_xpos + 3 * siteId;
+    const mjrRect viewport = {
+        0,
+        0,
+        static_cast<int>(width * scale),
+        static_cast<int>(height * scale)
+    };
 
-        mjvCamera lidarCamera;
-        mjv_defaultCamera(&lidarCamera);
+    // ========================================================
+    // Synchronize physics and rendering
+    // ========================================================
 
-        lidarCamera.type = mjCAMERA_FREE;
+    if (model_scene_) {
 
-        for (int i = 0; i < 3; ++i) {
-          lidarCamera.lookat[i] = position[i];
+        std::unique_lock<std::mutex> lock(physics_mutex_);
+
+        // ====================================================
+        // LiDAR frame synchronization
+        // ====================================================
+
+        if (pending_lidar_view_.has_value()) {
+
+            const int siteId =
+                mj_name2id(
+                    model(),
+                    mjOBJ_SITE,
+                    "lidar_link"
+                );
+
+            if (siteId >= 0) {
+
+                const mjtNum* position =
+                    data()->site_xpos + 3 * siteId;
+
+                const mjtNum* rotation =
+                    data()->site_xmat + 9 * siteId;
+
+                mjvCamera lidarCamera;
+
+                mjv_defaultCamera(&lidarCamera);
+
+                lidarCamera.type = mjCAMERA_FREE;
+
+                for (int i = 0; i < 3; ++i) {
+                    lidarCamera.lookat[i] = position[i];
+                }
+
+                // Synchronize ego vehicle pose.
+
+                lidar_view_renderer_.updateEgoPose(
+                    position,
+                    rotation
+                );
+
+                constexpr double radToDeg =
+                    57.29577951308232;
+
+                const double headingRad =
+                    std::atan2(
+                        rotation[3],
+                        rotation[0]
+                    );
+
+                const double headingDeg =
+                    headingRad * radToDeg;
+
+                constexpr double lookAhead = 10.0;
+
+                lidarCamera.lookat[0] =
+                    position[0] +
+                    lookAhead * std::cos(headingRad);
+
+                lidarCamera.lookat[1] =
+                    position[1] +
+                    lookAhead * std::sin(headingRad);
+
+                lidarCamera.lookat[2] =
+                    position[2] - 0.8;
+
+                lidarCamera.azimuth =
+                    headingDeg + lidar_view_azimuth_;
+
+                lidarCamera.elevation =
+                    lidar_view_elevation_;
+
+                lidarCamera.distance =
+                    lidar_view_distance_;
+
+                pending_lidar_view_->camera =
+                    mjv_camera2GLCamera(
+                        model(),
+                        data(),
+                        &lidarCamera
+                    );
+
+                pending_lidar_view_->camera.orthographic =
+                    false;
+            }
         }
 
-        // F1_LIDAR_HEADING_CAMERA
-        //
-        // The existing physics lock already protects
-        // site position and orientation.
+        // ====================================================
+        // MPC prediction synchronization
+        // ====================================================
 
-        const mjtNum* rotation =
-            data()->site_xmat + 9 * siteId;
+        if (has_model() && has_data()) {
 
-        // F1_LIVE_EGO_FRAME_SYNC
-        //
-        // Existing physics lock protects both
-        // camera and vehicle pose. No additional
-        // lock is required.
+            mpcPrediction =
+                MPCPredictionBridge::instance().latest();
 
-        lidar_view_renderer_.updateEgoPose(
-            position,
-            rotation
+            mpcPredictionTime =
+                static_cast<double>(data()->time);
+
+            mpcPredictionAvailable =
+                mpcPrediction.isFresh(mpcPredictionTime);
+        }
+
+        // ====================================================
+        // Synchronize the main rendering scene
+        // ====================================================
+
+        model_scene_->Sync(
+            model(),
+            data(),
+            viewport,
+            &vis_options_,
+            &perturb_,
+            &camera_,
+            {
+                plugin_scene_.geoms,
+                static_cast<size_t>(plugin_scene_.ngeom)
+            }
         );
 
+        // ====================================================
+        // Independent RGB camera scheduling
+        // ====================================================
 
-        constexpr double radToDeg =
-            57.29577951308232;
+        // Prepare camera state under the physics lock.
+        // No GPU rendering or pixel readback occurs here.
 
-        const double headingDeg =
-            std::atan2(
-                rotation[3],
-                rotation[0]
-            ) * radToDeg;
+        if (front_camera_enabled_ &&
+            has_model() &&
+            has_data() &&
+            front_camera_renderer_.isInitialized()) {
 
-        // F1_LIDAR_FORWARD_LOOK
+            constexpr double cameraFrequencyHz = 10.0;
 
-        constexpr double lookAhead = 10.0;
+            constexpr double cameraPeriod =
+                1.0 / cameraFrequencyHz;
 
-        const double headingRad =
-            std::atan2(rotation[3], rotation[0]);
+            const double simulationTime =
+                static_cast<double>(data()->time);
 
-        lidarCamera.lookat[0] =
-            position[0] +
-            lookAhead * std::cos(headingRad);
+            if (std::isfinite(simulationTime)) {
 
-        lidarCamera.lookat[1] =
-            position[1] +
-            lookAhead * std::sin(headingRad);
+                // Handle initialization and simulation resets.
 
-        lidarCamera.lookat[2] =
-            position[2] - 0.8;
+                if (front_camera_next_gpu_time_ < 0.0 ||
+                    simulationTime <
+                        front_camera_last_gpu_time_) {
 
-        lidarCamera.azimuth =
-            headingDeg + lidar_view_azimuth_;
+                    front_camera_next_gpu_time_ =
+                        simulationTime;
 
-        lidarCamera.elevation =
-            lidar_view_elevation_;
+                    front_camera_gpu_frames_ = 0;
+                }
 
-        lidarCamera.distance =
-            lidar_view_distance_;
+                front_camera_last_gpu_time_ =
+                    simulationTime;
 
-        pending_lidar_view_->camera =
-            mjv_camera2GLCamera(
-                model(), data(), &lidarCamera);
+                // Schedule the next camera rendering request.
 
-        pending_lidar_view_->camera.orthographic =
-            false;
-      }
+                if (simulationTime + 1e-9 >=
+                        front_camera_next_gpu_time_) {
+
+                    const int cameraId =
+                        front_camera_sensor_.cameraId();
+
+                    const auto cameraTarget =
+                        renderer_->GetRenderTargetHandle(
+                            "f1_front_rgb"
+                        );
+
+                    if (cameraId >= 0 &&
+                        cameraId < model()->ncam &&
+                        cameraTarget !=
+                            Renderer::kInvalidRenderTarget) {
+
+                        mjvCamera rgbCamera;
+
+                        mjv_defaultCamera(&rgbCamera);
+
+                        rgbCamera.type = mjCAMERA_FIXED;
+
+                        rgbCamera.fixedcamid = cameraId;
+
+                        Renderer::View view =
+                            GetSceneView();
+
+                        view.camera =
+                            mjv_camera2GLCamera(
+                                model(),
+                                data(),
+                                &rgbCamera
+                            );
+
+                        view.render_target =
+                            cameraTarget;
+
+                        view.draw_mode =
+                            mjDRAW_MODE_DEFAULT;
+
+                        // GPU-only camera rendering.
+
+                        view.readback = false;
+
+                        view.shadows = false;
+
+                        view.reflections = false;
+
+                        view.post_processing = false;
+
+                        // Full offscreen camera viewport.
+
+                        view.rel_viewport[0] = 0.0f;
+                        view.rel_viewport[1] = 0.0f;
+                        view.rel_viewport[2] = 1.0f;
+                        view.rel_viewport[3] = 1.0f;
+
+                        if (view.scene !=
+                                Renderer::kInvalidScene) {
+
+                            frontCameraView = view;
+
+                            front_camera_next_gpu_time_ +=
+                                cameraPeriod;
+
+                            // Skip missed deadlines rather
+                            // than accumulating a backlog.
+
+                            if (front_camera_next_gpu_time_
+                                    <= simulationTime) {
+
+                                front_camera_next_gpu_time_ =
+                                    simulationTime +
+                                    cameraPeriod;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    } // Physics synchronization lock released.
+
+    // ========================================================
+    // UI and main rendering views
+    // ========================================================
+
+    imgui_bridge_->Update();
+
+    Renderer::View views[2] = {
+        GetSceneView(),
+        GetUxView()
+    };
+
+    renderer_->ResizeRenderTarget(
+        Renderer::kWindowRenderTarget,
+        viewport.width,
+        viewport.height
+    );
+
+    auto target =
+        renderer_->GetRenderTargetHandle("pixels");
+
+    if (IsHeadless(window_->GetGraphicsMode())) {
+
+        renderer_->ResizeRenderTarget(
+            target,
+            viewport.width,
+            viewport.height
+        );
+
+        views[0].render_target = target;
+
+        views[1].render_target = target;
     }
 
-    // Capture prediction under the existing
-    // physics lock. No new lock is introduced.
+    // ========================================================
+    // LiDAR GPU visualization
+    // ========================================================
 
-    if (has_model() && has_data()) {
+    UpdateLiDARVisualization();
 
-        mpcPrediction =
-            MPCPredictionBridge::instance().latest();
+    // Preserve the existing MPC visualization state.
+    // MPC trajectory rendering remains disabled.
 
-        mpcPredictionTime =
-            static_cast<double>(data()->time);
+    if (false &&
+        mpcPredictionAvailable &&
+        lidar_view_renderer_.isEnabled()) {
 
-        mpcPredictionAvailable =
-            mpcPrediction.isFresh(mpcPredictionTime);
+        if (!lidar_view_renderer_.updateMPCPrediction(
+                mpcPrediction,
+                mpcPredictionTime,
+                0.0)) {
+
+            lidar_view_renderer_.hideMPCPrediction();
+        }
+
+    } else {
+
+        lidar_view_renderer_.hideMPCPrediction();
     }
 
-    model_scene_->Sync(model(), data(), viewport, &vis_options_, &perturb_, &camera_,
-                       {plugin_scene_.geoms, static_cast<size_t>(plugin_scene_.ngeom)});
-  }
-  imgui_bridge_->Update();
+    // ========================================================
+    // Determine active rendering requests
+    // ========================================================
 
-  Renderer::View views[2] = {GetSceneView(), GetUxView()};
-  renderer_->ResizeRenderTarget(Renderer::kWindowRenderTarget, viewport.width, viewport.height);
+    const bool renderLidar =
+        pending_lidar_view_.has_value();
 
-  auto target = renderer_->GetRenderTargetHandle("pixels");
-  if (IsHeadless(window_->GetGraphicsMode())) {
-    renderer_->ResizeRenderTarget(target, viewport.width, viewport.height);
-    views[0].render_target = target;
-    views[1].render_target = target;
-  }
+    const bool renderCamera =
+        frontCameraView.has_value();
 
-  UpdateLiDARVisualization();
+    const auto renderStart =
+        LiDARRenderClock::now();
 
-  // Update independent MPC trajectory geometry.
-  // The copied snapshot remains safe outside
-  // the existing physics lock.
+    // ========================================================
+    // F1_UNIFIED_SENSOR_RENDERING
+    // ========================================================
 
-  if (false &&
-    mpcPredictionAvailable &&
-    lidar_view_renderer_.isEnabled()) {
+    if (renderLidar || renderCamera) {
 
-      if (!lidar_view_renderer_.updateMPCPrediction(
-              mpcPrediction,
-              mpcPredictionTime,
-              0.0)) {
+        std::vector<Renderer::View> combined;
 
-          lidar_view_renderer_.hideMPCPrediction();
-      }
+        combined.reserve(4);
 
-  } else {
+        // ====================================================
+        // Window-priority rendering
+        // ====================================================
 
-      lidar_view_renderer_.hideMPCPrediction();
-  }
+        if (front_camera_enabled_ &&
+            !IsHeadless(window_->GetGraphicsMode())) {
 
-  const bool renderLidar =
-      pending_lidar_view_.has_value();
+            // Render the main window and UI first.
 
-  const auto renderStart =
-      LiDARRenderClock::now();
+            combined.push_back(views[0]);
 
-  if (renderLidar) {
-    std::vector<Renderer::View> combined;
-    combined.reserve(3);
+            combined.push_back(views[1]);
 
-    combined.push_back(*pending_lidar_view_);
-    combined.push_back(views[0]);
-    combined.push_back(views[1]);
+            // Optional offscreen sensor requests afterwards.
 
-    renderer_->Render(combined);
+            if (renderLidar) {
 
-    pending_lidar_view_.reset();
-  } else {
-    renderer_->Render(views);
-  }
+                combined.push_back(
+                    *pending_lidar_view_
+                );
+            }
 
-  const auto renderEnd =
-      LiDARRenderClock::now();
+            if (renderCamera) {
 
-  if (renderLidar) {
-    ++lidar_view_render_count_;
+                combined.push_back(
+                    *frontCameraView
+                );
+            }
 
-    // This measures the complete combined GPU
-    // submission, not the isolated LiDAR pass.
+        } else {
 
-    const double combinedMs =
-        std::chrono::duration<double, std::milli>(
-            renderEnd - renderStart
-        ).count();
+            // Preserve the original stable LiDAR rendering
+            // order when RGB camera rendering is disabled.
+            // Headless mode also retains offscreen-first order.
 
-    static auto reportTime = renderStart;
-    static unsigned int frames = 0;
+            if (renderLidar) {
+
+                combined.push_back(
+                    *pending_lidar_view_
+                );
+            }
+
+            if (renderCamera) {
+
+                combined.push_back(
+                    *frontCameraView
+                );
+            }
+
+            combined.push_back(views[0]);
+
+            combined.push_back(views[1]);
+        }
+
+        // ====================================================
+        // Single unified rendering submission
+        // ====================================================
+
+        renderer_->Render(combined);
+
+        // Release submitted LiDAR request.
+
+        if (renderLidar) {
+
+            pending_lidar_view_.reset();
+        }
+
+        // ====================================================
+        // Camera submission telemetry
+        // ====================================================
+
+        if (renderCamera) {
+
+            ++front_camera_gpu_frames_;
+
+            if (front_camera_gpu_frames_ == 1 ||
+                front_camera_gpu_frames_ % 30 == 0) {
+
+                std::printf(
+                    "[F1 CAMERA GPU ONLY] "
+                    "t=%.6f "
+                    "submissions=%llu "
+                    "readback=0 "
+                    "target_hz=10.0\n",
+                    front_camera_last_gpu_time_,
+                    static_cast<unsigned long long>(
+                        front_camera_gpu_frames_
+                    )
+                );
+
+                std::fflush(stdout);
+            }
+        }
+
+    } else {
+
+        // Normal Studio rendering without sensor requests.
+
+        renderer_->Render(views);
+    }
+
+    // ========================================================
+    // Unified rendering performance
+    // ========================================================
+
+    const auto renderEnd =
+        LiDARRenderClock::now();
+
+    if (renderLidar) {
+
+        ++lidar_view_render_count_;
+
+        const double combinedMs =
+            std::chrono::duration<double, std::milli>(
+                renderEnd - renderStart
+            ).count();
+
+        static auto reportTime = renderStart;
+
+        static unsigned int frames = 0;
+
+        static double totalMs = 0.0;
+
+        static double maxMs = 0.0;
+
+        ++frames;
+
+        totalMs += combinedMs;
+
+        if (combinedMs > maxMs) {
+
+            maxMs = combinedMs;
+        }
+
+        const double elapsed =
+            std::chrono::duration<double>(
+                renderEnd - reportTime
+            ).count();
+
+        if (elapsed >= 2.0) {
+
+            std::printf(
+                "[F1 UNIFIED RENDER PERF] "
+                "fps=%.2f "
+                "avg_combined=%.3f ms "
+                "max_combined=%.3f ms "
+                "frames=%u\n",
+                frames / elapsed,
+                totalMs / frames,
+                maxMs,
+                frames
+            );
+
+            reportTime = renderEnd;
+
+            frames = 0;
+
+            totalMs = 0.0;
+
+            maxMs = 0.0;
+        }
+    }
+
+    // ========================================================
+    // Present the main Studio frame
+    // ========================================================
+
+    window_->EndFrame();
+
+    window_->Present(
+        renderer_->GetPixels(target)
+    );
+}
+
+
+// ==============================================
+// F1 RGB Camera Initialization
+// ==============================================
+
+void App::InitializeFrontCamera()
+{
+    ResetFrontCamera();
+
+    const char* enabled =
+        std::getenv("F1_RGB_CAMERA");
+
+    if (!enabled ||
+        std::strcmp(enabled, "1") != 0) {
+
+        return;
+    }
+
+    if (!renderer_ ||
+        !has_model() ||
+        !has_data()) {
+
+        return;
+    }
+
+    CameraConfig config;
+
+    std::string error;
+
+    if (!config.loadFromYaml(
+            "config/camera.yaml",
+            error)) {
+
+        std::fprintf(
+            stderr,
+            "[F1 CAMERA] Configuration failed: %s\n",
+            error.c_str()
+        );
+
+        return;
+    }
+
+    if (!config.enabled) {
+        return;
+    }
+
+    if (!front_camera_sensor_.initialize(
+            model(),
+            config,
+            error)) {
+
+        std::fprintf(
+            stderr,
+            "[F1 CAMERA] Sensor initialization failed: %s\n",
+            error.c_str()
+        );
+
+        return;
+    }
+
+    if (!front_camera_renderer_.initialize(
+            *renderer_,
+            config,
+            error)) {
+
+        std::fprintf(
+            stderr,
+            "[F1 CAMERA] Renderer initialization failed: %s\n",
+            error.c_str()
+        );
+
+        return;
+    }
+
+    front_camera_enabled_ = true;
+
+    std::printf(
+        "[F1 CAMERA] Initialized "
+        "id=%d resolution=%dx%d "
+        "frequency=%.1f Hz fov=%.2f deg\n",
+        front_camera_sensor_.cameraId(),
+        config.width,
+        config.height,
+        config.frequencyHz,
+        config.verticalFovDeg
+    );
+}
+
+// ==============================================
+// F1 RGB Camera Reset
+// ==============================================
+
+void App::ResetFrontCamera()
+{
+    front_camera_enabled_ = false;
+    front_camera_next_gpu_time_ = -1.0;
+    front_camera_last_gpu_time_ = -1.0;
+    front_camera_gpu_frames_ = 0;
+
+    front_camera_sensor_.reset();
+
+    front_camera_renderer_.reset();
+
+    front_camera_frame_.clear();
+
+    front_camera_pixels_.clear();
+}
+
+// ==============================================
+// F1 RGB Camera Capture
+// ==============================================
+
+
+void App::CaptureFrontCamera()
+{
+
+    if (!front_camera_enabled_ ||
+        !has_model() ||
+        !has_data() ||
+        !renderer_) {
+
+        return;
+    }
+
+
+
+    // Request a frame according to the
+    // configured simulation-time acquisition rate.
+
+    const auto request =
+        front_camera_sensor_.beginCapture(
+            data()->time
+        );
+
+    if (!request) {
+        return;
+    }
+
+    double acquisitionTimeMs = 0.0;
+
+    std::string error;
+
+    const auto sceneView = GetSceneView();
+
+    // Render the RGB camera and retrieve pixel data.
+
+    if (!front_camera_renderer_.capture(
+            model(),
+            data(),
+            *request,
+            sceneView,
+            front_camera_pixels_,
+            acquisitionTimeMs,
+            error)) {
+
+        front_camera_sensor_.cancelCapture(*request);
+
+        std::fprintf(
+            stderr,
+            "[F1 CAMERA] Capture failed: %s\n",
+            error.c_str()
+        );
+
+        front_camera_enabled_ = false;
+
+        return;
+    }
+
+    // Publish the completed RGB frame.
+
+    if (!front_camera_sensor_.completeCapture(
+            *request,
+            std::move(front_camera_pixels_),
+            acquisitionTimeMs,
+            front_camera_frame_,
+            error)) {
+
+        std::fprintf(
+            stderr,
+            "[F1 CAMERA] Frame rejected: %s\n",
+            error.c_str()
+        );
+
+        front_camera_enabled_ = false;
+
+        return;
+    }
+
+
+    const auto& frame = front_camera_frame_;
+
+    // Continuous acquisition performance monitoring.
+    using CameraClock = std::chrono::steady_clock;
+
+    const auto now = CameraClock::now();
+
+    static auto reportStart = now;
+    static double simulationStart = frame.timestamp;
+
+    static std::uint64_t generation = request->generation;
+    static std::uint64_t previousSequence = 0;
+    static std::uint64_t samples = 0;
+
     static double totalMs = 0.0;
     static double maxMs = 0.0;
 
-    ++frames;
-    totalMs += combinedMs;
+    // Reset reporting after a simulation reset or model reload.
+    if (previousSequence == 0 ||
+        request->generation != generation ||
+        frame.sequence <= previousSequence) {
 
-    if (combinedMs > maxMs) {
-      maxMs = combinedMs;
+        reportStart = now;
+        simulationStart = frame.timestamp;
+
+        generation = request->generation;
+        samples = 0;
+        totalMs = 0.0;
+        maxMs = 0.0;
     }
 
-    const double elapsed =
+    previousSequence = frame.sequence;
+
+    ++samples;
+    totalMs += frame.acquisitionTimeMs;
+
+    if (frame.acquisitionTimeMs > maxMs) {
+        maxMs = frame.acquisitionTimeMs;
+    }
+
+    const double wallElapsed =
         std::chrono::duration<double>(
-            renderEnd - reportTime
+            now - reportStart
         ).count();
 
-    if (elapsed >= 2.0) {
-      std::printf(
-          "[F1 UNIFIED RENDER PERF] "
-          "fps=%.2f avg_combined=%.3f ms "
-          "max_combined=%.3f ms frames=%u\n",
-          frames / elapsed,
-          totalMs / frames,
-          maxMs,
-          frames
-      );
+    const double simulationElapsed =
+        frame.timestamp - simulationStart;
 
-      reportTime = renderEnd;
-      frames = 0;
-      totalMs = 0.0;
-      maxMs = 0.0;
+    if (wallElapsed >= 5.0 && samples > 1) {
+
+        const double intervals =
+            static_cast<double>(samples - 1);
+
+        const double wallFps =
+            intervals / wallElapsed;
+
+        const double simulationHz =
+            simulationElapsed > 0.0
+                ? intervals / simulationElapsed
+                : 0.0;
+
+        const double realTimeFactor =
+            simulationElapsed / wallElapsed;
+
+        std::printf(
+            "[F1 CAMERA LIVE] "
+            "sequence=%llu "
+            "resolution=%dx%d "
+            "wall_fps=%.2f "
+            "simulation_hz=%.2f "
+            "rtf=%.3f "
+            "avg_ms=%.3f "
+            "max_ms=%.3f "
+            "samples=%llu\n",
+            static_cast<unsigned long long>(frame.sequence),
+            frame.width,
+            frame.height,
+            wallFps,
+            simulationHz,
+            realTimeFactor,
+            totalMs / static_cast<double>(samples),
+            maxMs,
+            static_cast<unsigned long long>(samples)
+        );
+
+        reportStart = now;
+        simulationStart = frame.timestamp;
+
+        samples = 1;
+        totalMs = frame.acquisitionTimeMs;
+        maxMs = frame.acquisitionTimeMs;
     }
-  }
-
-  window_->EndFrame();
-  window_->Present(renderer_->GetPixels(target));
 }
+
 
 std::span<const std::byte> App::RenderToTexture(mjvCamera* camera, int width, int height) {
   auto target = renderer_->GetRenderTargetHandle("tmp");
@@ -2579,7 +3167,7 @@ void App::InitModelScene() {
   // ==========================================
   // Release previous LiDAR resources
   // ==========================================
-
+  ResetFrontCamera();
   lidar_renderer_.reset();
 
   lidar_view_renderer_.reset();
@@ -2737,6 +3325,7 @@ void App::InitModelScene() {
       std::fflush(stdout);
     }
   }
+  InitializeFrontCamera();
 }
 
 void App::ProcessPendingLoads() {
