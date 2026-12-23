@@ -36,6 +36,7 @@
 #include "render/filament/support/renderer.h"
 #include "LiDARFilamentRenderer.h"
 #include "CameraFilamentRenderer.h"
+#include "CameraTrajectoryProjector.h"
 #include "studio/hal/graphics_mode.h"
 #include "studio/hal/window.h"
 #include "studio/render/model_scene.h"
@@ -323,6 +324,11 @@ class App {
 
   CameraFilamentRenderer front_camera_renderer_;
 
+  // MPC trajectory projected into the RGB camera image.
+
+  f1::CameraTrajectoryProjection
+      front_camera_trajectory_{};
+
   CameraFrame front_camera_frame_;
 
   std::vector<std::uint8_t>
@@ -337,6 +343,23 @@ class App {
   double front_camera_last_gpu_time_ = -1.0;
 
   std::uint64_t front_camera_gpu_frames_ = 0;
+
+  // ============================================================
+  // F1 RGB CAMERA GPU VISUALIZATION
+  // ============================================================
+
+  // Registered ImGui texture referencing the existing
+  // front RGB camera render target.
+
+  std::uintptr_t front_camera_texture_ = 0;
+
+  // Register or refresh the existing GPU camera texture.
+
+  void UpdateFrontCameraTexture();
+
+  // Draw the independent RGB camera visualization panel.
+
+  void DrawFrontCameraGui();
 
   // Camera lifecycle
 

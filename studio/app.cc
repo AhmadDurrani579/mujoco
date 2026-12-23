@@ -1734,6 +1734,400 @@ void App::DrawLiDARBEVGui()
     ImGui::End();
 }
 
+
+// ============================================================
+// F1 RGB CAMERA TEXTURE REGISTRATION
+// ============================================================
+
+void App::UpdateFrontCameraTexture()
+{
+    if (!front_camera_enabled_ ||
+        !front_camera_renderer_.isInitialized() ||
+        !renderer_ ||
+        !imgui_bridge_ ||
+        front_camera_gpu_frames_ == 0) {
+
+        return;
+    }
+
+    // Retrieve the existing camera render target.
+
+    const auto target =
+        renderer_->GetRenderTargetHandle(
+            "f1_front_rgb"
+        );
+
+    if (target ==
+        Renderer::kInvalidRenderTarget) {
+
+        return;
+    }
+
+    // Borrow the existing GPU colour texture.
+
+    auto* gpuTexture =
+        renderer_->GetRenderTargetColorTexture(
+            target
+        );
+
+    if (!gpuTexture) {
+
+        return;
+    }
+
+    // Register or refresh the external texture.
+    // No CPU image upload is performed.
+
+    const auto textureId =
+        imgui_bridge_->RegisterExternalTexture(
+            front_camera_texture_,
+            gpuTexture
+        );
+
+    if (textureId == 0) {
+
+        return;
+    }
+
+    if (front_camera_texture_ == 0) {
+
+        std::printf(
+            "[F1 RGB CAMERA VIEW] "
+            "GPU texture registered successfully\n"
+        );
+
+        std::fflush(stdout);
+    }
+
+    front_camera_texture_ = textureId;
+}
+
+// ============================================================
+// F1 LIVE RGB CAMERA GUI
+// ============================================================
+
+void App::DrawFrontCameraGui()
+{
+    if (!front_camera_enabled_) {
+
+        return;
+    }
+
+    ImGui::SetNextWindowSize(
+        ImVec2(640.0f, 480.0f),
+        ImGuiCond_FirstUseEver
+    );
+
+    if (ImGui::Begin("RGB Camera")) {
+
+        ImGui::TextUnformatted(
+            "Front RGB | Live Camera"
+        );
+
+        ImGui::Separator();
+
+        if (!front_camera_renderer_.isInitialized()) {
+
+            ImGui::TextDisabled(
+                "Camera unavailable"
+            );
+
+        } else {
+
+            // ================================================
+            // Camera telemetry
+            // ================================================
+
+            ImGui::Text(
+                "Resolution: %d x %d",
+                front_camera_renderer_.width(),
+                front_camera_renderer_.height()
+            );
+
+            ImGui::Text(
+                "Target acquisition: %.1f Hz",
+                10.0
+            );
+
+            ImGui::Text(
+                "Render requests: %llu",
+                static_cast<unsigned long long>(
+                    front_camera_gpu_frames_
+                )
+            );
+
+            ImGui::Text(
+                "Received RGB frames: %llu",
+                static_cast<unsigned long long>(
+                    front_camera_renderer_.frameCount()
+                )
+            );
+
+            const char* readbackEnv =
+                std::getenv("F1_RGB_READBACK");
+
+            const bool readbackEnabled =
+                readbackEnv &&
+                std::strcmp(readbackEnv, "1") == 0 &&
+                !IsHeadless(
+                    window_->GetGraphicsMode()
+                );
+
+            ImGui::Text(
+                "Readback: %s",
+                readbackEnabled
+                    ? "Asynchronous"
+                    : "GPU only"
+            );
+
+            if (readbackEnabled) {
+
+                const auto stats =
+                    front_camera_renderer_
+                        .asyncStatistics();
+
+                ImGui::Text(
+                    "Dropped captures: %llu",
+                    static_cast<unsigned long long>(
+                        stats.dropped
+                    )
+                );
+
+                ImGui::Text(
+                    "Buffers: %zu free | %zu pending",
+                    stats.free,
+                    stats.inFlight
+                );
+            }
+
+            ImGui::Separator();
+
+            // ================================================
+            // Retrieve existing GPU camera texture
+            // ================================================
+
+            UpdateFrontCameraTexture();
+
+            if (front_camera_texture_ != 0 &&
+                front_camera_gpu_frames_ > 0) {
+
+                const ImVec2 available =
+                    ImGui::GetContentRegionAvail();
+
+                const int cameraWidth =
+                    front_camera_renderer_.width();
+
+                const int cameraHeight =
+                    front_camera_renderer_.height();
+
+                if (cameraWidth > 0 &&
+                    cameraHeight > 0 &&
+                    available.x > 0.0f &&
+                    available.y > 0.0f) {
+
+                    // Preserve the camera aspect ratio.
+
+                    const float aspectRatio =
+                        static_cast<float>(cameraWidth) /
+                        static_cast<float>(cameraHeight);
+
+                    float imageWidth =
+                        available.x;
+
+                    float imageHeight =
+                        imageWidth / aspectRatio;
+
+                    if (imageHeight > available.y) {
+
+                        imageHeight = available.y;
+
+                        imageWidth =
+                            imageHeight * aspectRatio;
+                    }
+
+                    // Centre the camera image horizontally.
+
+                    const float horizontalOffset =
+                        (available.x - imageWidth) *
+                        0.5f;
+
+                    if (horizontalOffset > 0.0f) {
+
+                        ImGui::SetCursorPosX(
+                            ImGui::GetCursorPosX() +
+                            horizontalOffset
+                        );
+                    }
+                  // ========================================================
+                  // Direct GPU camera image
+                  // ========================================================
+
+                  ImGui::Image(
+                      static_cast<ImTextureID>(
+                          front_camera_texture_
+                      ),
+                      ImVec2(
+                          imageWidth,
+                          imageHeight
+                      ),
+                      ImVec2(0.0f, 1.0f),
+                      ImVec2(1.0f, 0.0f)
+                  );
+
+                  // ========================================================
+                  // F1 RGB MPC TRAJECTORY OVERLAY
+                  // ========================================================
+
+                  if (front_camera_trajectory_.valid) {
+
+                      const ImVec2 imageMin =
+                          ImGui::GetItemRectMin();
+
+                      const ImVec2 imageMax =
+                          ImGui::GetItemRectMax();
+
+                      const float displayWidth =
+                          imageMax.x - imageMin.x;
+
+                      const float displayHeight =
+                          imageMax.y - imageMin.y;
+
+                      ImDrawList* drawList =
+                          ImGui::GetWindowDrawList();
+
+                      constexpr ImU32 guidelineColor =
+                          IM_COL32(255, 210, 0, 255);
+
+                      constexpr ImU32 outlineColor =
+                          IM_COL32(0, 0, 0, 180);
+
+                      constexpr float lineThickness = 3.0f;
+
+                      // Convert normalized camera coordinates
+                      // into actual ImGui screen coordinates.
+
+                      auto toScreen = [&](
+                          const f1::CameraImagePoint& point
+                      ) {
+
+                          return ImVec2(
+                              imageMin.x +
+                                  static_cast<float>(point.u) *
+                                  displayWidth,
+
+                              imageMin.y +
+                                  static_cast<float>(point.v) *
+                                  displayHeight
+                          );
+                      };
+
+
+auto drawGuideline = [&](
+    const auto& segments,
+    std::size_t count
+) {
+    ImVector<ImVec2> points;
+
+    auto flush = [&]() {
+        if (points.Size >= 2) {
+
+            drawList->AddPolyline(
+                points.Data,
+                points.Size,
+                outlineColor,
+                ImDrawFlags_None,
+                lineThickness + 2.0f
+            );
+
+            drawList->AddPolyline(
+                points.Data,
+                points.Size,
+                guidelineColor,
+                ImDrawFlags_None,
+                lineThickness
+            );
+        }
+
+        points.clear();
+    };
+
+    for (std::size_t i = 0; i < count; ++i) {
+
+        const ImVec2 a =
+            toScreen(segments[i].start);
+
+        const ImVec2 b =
+            toScreen(segments[i].end);
+
+        if (points.Size > 0) {
+
+            const ImVec2 previous =
+                points.back();
+
+            const float dx = previous.x - a.x;
+            const float dy = previous.y - a.y;
+
+            // Preserve genuine clipping gaps.
+            if (dx * dx + dy * dy > 0.25f) {
+                flush();
+            }
+        }
+
+        if (points.Size == 0) {
+            points.push_back(a);
+        }
+
+        points.push_back(b);
+    }
+
+    flush();
+};
+
+const ImDrawListFlags previousFlags =
+    drawList->Flags;
+
+drawList->Flags |=
+    ImDrawListFlags_AntiAliasedLines;
+
+drawList->PushClipRect(
+    imageMin,
+    imageMax,
+    true
+);
+
+// Continuous left guideline.
+drawGuideline(
+    front_camera_trajectory_.left,
+    front_camera_trajectory_.leftCount
+);
+
+// Continuous right guideline.
+drawGuideline(
+    front_camera_trajectory_.right,
+    front_camera_trajectory_.rightCount
+);
+
+drawList->PopClipRect();
+
+drawList->Flags = previousFlags;
+
+                  }
+
+
+                }
+
+            } else {
+
+                ImGui::TextDisabled(
+                    "Waiting for camera frame..."
+                );
+            }
+        }
+    }
+
+    ImGui::End();
+}
+
 // ==============================================
 // Independent LiDAR 3D visualization window
 // ==============================================
@@ -2121,6 +2515,25 @@ void App::Render() {
 
     std::optional<Renderer::View> frontCameraView;
 
+    // Projection associated with the current RGB render request.
+
+    f1::CameraTrajectoryProjection pendingCameraTrajectory{};
+
+    // F1_ASYNC_RGB_ACQUISITION
+
+    CameraFilamentRenderer::AsyncCapture asyncCameraCapture;
+
+    bool cameraClockReset = false;
+
+    const char* readbackEnv =
+        std::getenv("F1_RGB_READBACK");
+
+    const bool enableAsyncReadback =
+        front_camera_enabled_ &&
+        readbackEnv &&
+        std::strcmp(readbackEnv, "1") == 0 &&
+        !IsHeadless(window_->GetGraphicsMode());
+
     // ========================================================
     // Main viewport
     // ========================================================
@@ -2244,6 +2657,263 @@ void App::Render() {
                 mpcPrediction.isFresh(mpcPredictionTime);
         }
 
+        // ========================================================
+        // F1 MAIN-WORLD MPC GUIDELINES
+        // ========================================================
+        //
+        // Draw the predicted vehicle boundaries directly in the
+        // main MuJoCo world. Save the plugin geometry count because
+        // these temporary geoms are needed for only this render.
+
+        const int basePluginGeomCount =
+            plugin_scene_.ngeom;
+
+        if (mpcPredictionAvailable) {
+
+            f1::MPCFootprintPrediction occupancy;
+
+            if (occupancy.build(
+                    mpcPrediction,
+                    mpcPredictionTime)) {
+
+                constexpr float yellow[4] = {
+                    1.0f, 0.78f, 0.0f, 1.0f
+                };
+
+                constexpr mjtNum lineRadius = 0.055;
+                constexpr mjtNum roadOffsetZ = 0.08;
+
+                auto addGuidelineSegment = [&](
+                    const f1::FootprintPoint& fromPoint,
+                    const f1::FootprintPoint& toPoint,
+                    mjtNum radius
+                ) {
+                    if (plugin_scene_.ngeom >=
+                        plugin_scene_.maxgeom) {
+
+                        return;
+                    }
+
+                    mjtNum from[3] = {
+                        static_cast<mjtNum>(fromPoint.x),
+                        static_cast<mjtNum>(fromPoint.y),
+                        roadOffsetZ
+                    };
+
+                    mjtNum to[3] = {
+                        static_cast<mjtNum>(toPoint.x),
+                        static_cast<mjtNum>(toPoint.y),
+                        roadOffsetZ
+                    };
+
+                    mjvGeom* geom =
+                        &plugin_scene_.geoms[
+                            plugin_scene_.ngeom++
+                        ];
+
+                    mjv_initGeom(
+                        geom,
+                        mjGEOM_CAPSULE,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        yellow
+                    );
+
+                    mjv_connector(
+                        geom,
+                        mjGEOM_CAPSULE,
+                        radius,
+                        from,
+                        to
+                    );
+
+                    geom->category = mjCAT_DECOR;
+                    geom->emission = 0.30f;
+                };
+
+                for (std::size_t i = 1;
+                    i < occupancy.footprintCount;
+                    ++i) {
+
+                    const auto& previous =
+                        occupancy.footprints[i - 1];
+
+                    const auto& current =
+                        occupancy.footprints[i];
+
+                    // Front-left predicted boundary.
+
+                    addGuidelineSegment(
+                        previous.corners[0],
+                        current.corners[0],
+                        lineRadius
+                    );
+
+                    // Front-right predicted boundary.
+
+                    addGuidelineSegment(
+                        previous.corners[3],
+                        current.corners[3],
+                        lineRadius
+                    );
+                }
+
+                // ========================================================
+                // Physical distance markers along the predicted path
+                // ========================================================
+
+                constexpr std::array<double, 3>
+                    markerDistances{
+                        5.0,
+                        10.0,
+                        20.0
+                    };
+
+                // 5 m is short, 10 m is medium,
+                // and 20 m spans the complete corridor.
+
+                constexpr std::array<double, 3>
+                    markerWidthScales{
+                        0.35,
+                        0.65,
+                        1.0
+                    };
+
+                constexpr mjtNum markerRadius = 0.040;
+
+                std::size_t markerIndex = 0;
+                double accumulatedDistance = 0.0;
+
+                for (std::size_t i = 1;
+                     i < occupancy.footprintCount &&
+                     markerIndex < markerDistances.size();
+                     ++i) {
+
+                    const auto& previous =
+                        occupancy.footprints[i - 1];
+
+                    const auto& current =
+                        occupancy.footprints[i];
+
+                    const double segmentLength =
+                        std::hypot(
+                            current.x - previous.x,
+                            current.y - previous.y
+                        );
+
+                    if (!std::isfinite(segmentLength) ||
+                        segmentLength <= 1e-9) {
+
+                        continue;
+                    }
+
+                    while (
+                        markerIndex <
+                            markerDistances.size() &&
+
+                        markerDistances[markerIndex] <=
+                            accumulatedDistance +
+                            segmentLength
+                    ) {
+
+                        const double interpolation =
+                            std::clamp(
+                                (
+                                    markerDistances[markerIndex] -
+                                    accumulatedDistance
+                                ) / segmentLength,
+                                0.0,
+                                1.0
+                            );
+
+                        auto interpolateCorner = [&](
+                            const f1::FootprintPoint& a,
+                            const f1::FootprintPoint& b
+                        ) {
+                            f1::FootprintPoint result{};
+
+                            result.x =
+                                std::lerp(
+                                    a.x,
+                                    b.x,
+                                    interpolation
+                                );
+
+                            result.y =
+                                std::lerp(
+                                    a.y,
+                                    b.y,
+                                    interpolation
+                                );
+
+                            return result;
+                        };
+
+                        const auto fullLeft =
+                            interpolateCorner(
+                                previous.corners[0],
+                                current.corners[0]
+                            );
+
+                        const auto fullRight =
+                            interpolateCorner(
+                                previous.corners[3],
+                                current.corners[3]
+                            );
+
+                        const double centreX =
+                            0.5 * (
+                                fullLeft.x +
+                                fullRight.x
+                            );
+
+                        const double centreY =
+                            0.5 * (
+                                fullLeft.y +
+                                fullRight.y
+                            );
+
+                        const double widthScale =
+                            markerWidthScales[markerIndex];
+
+                        f1::FootprintPoint markerLeft{};
+                        f1::FootprintPoint markerRight{};
+
+                        markerLeft.x =
+                            centreX +
+                            widthScale *
+                            (fullLeft.x - centreX);
+
+                        markerLeft.y =
+                            centreY +
+                            widthScale *
+                            (fullLeft.y - centreY);
+
+                        markerRight.x =
+                            centreX +
+                            widthScale *
+                            (fullRight.x - centreX);
+
+                        markerRight.y =
+                            centreY +
+                            widthScale *
+                            (fullRight.y - centreY);
+
+                        addGuidelineSegment(
+                            markerLeft,
+                            markerRight,
+                            markerRadius
+                        );
+
+                        ++markerIndex;
+                    }
+
+                    accumulatedDistance +=
+                        segmentLength;
+                }
+            }
+        }
         // ====================================================
         // Synchronize the main rendering scene
         // ====================================================
@@ -2260,6 +2930,7 @@ void App::Render() {
                 static_cast<size_t>(plugin_scene_.ngeom)
             }
         );
+        plugin_scene_.ngeom = basePluginGeomCount;
 
         // ====================================================
         // Independent RGB camera scheduling
@@ -2286,13 +2957,15 @@ void App::Render() {
                 // Handle initialization and simulation resets.
 
                 if (front_camera_next_gpu_time_ < 0.0 ||
-                    simulationTime <
-                        front_camera_last_gpu_time_) {
+                  simulationTime <
+                      front_camera_last_gpu_time_) {
 
-                    front_camera_next_gpu_time_ =
-                        simulationTime;
+                  front_camera_next_gpu_time_ =
+                      simulationTime;
 
-                    front_camera_gpu_frames_ = 0;
+                  front_camera_gpu_frames_ = 0;
+
+                  cameraClockReset = true;
                 }
 
                 front_camera_last_gpu_time_ =
@@ -2348,7 +3021,7 @@ void App::Render() {
 
                         view.reflections = false;
 
-                        view.post_processing = false;
+                        view.post_processing = true;
 
                         // Full offscreen camera viewport.
 
@@ -2361,6 +3034,105 @@ void App::Render() {
                                 Renderer::kInvalidScene) {
 
                             frontCameraView = view;
+
+                            // ========================================================
+                            // F1_CAMERA_MPC_TRAJECTORY
+                            // ========================================================
+
+                            const int projectionCameraId =
+                                mj_name2id(
+                                    model(),
+                                    mjOBJ_CAMERA,
+                                    "front_rgb"
+                                );
+
+                            if (projectionCameraId >= 0) {
+
+                                f1::CameraProjectionPose projectionPose{};
+
+                                const mjtNum* cameraPosition =
+                                    data()->cam_xpos +
+                                    3 * projectionCameraId;
+
+                                const mjtNum* cameraRotation =
+                                    data()->cam_xmat +
+                                    9 * projectionCameraId;
+
+                                for (int i = 0; i < 3; ++i) {
+
+                                    projectionPose.position[i] =
+                                        cameraPosition[i];
+                                }
+
+                                for (int i = 0; i < 9; ++i) {
+
+                                    projectionPose.rotation[i] =
+                                        cameraRotation[i];
+                                }
+
+                                projectionPose.verticalFovDeg =
+                                    model()->cam_fovy[projectionCameraId];
+
+                                projectionPose.width =
+                                    front_camera_renderer_.width();
+
+                                projectionPose.height =
+                                    front_camera_renderer_.height();
+
+                                projectionPose.valid = true;
+
+                                const bool projected =
+                                    f1::CameraTrajectoryProjector::project(
+                                        mpcPrediction,
+                                        projectionPose,
+                                        simulationTime,
+                                        pendingCameraTrajectory
+                                    );
+
+                                if (front_camera_gpu_frames_ % 30 == 0) {
+
+                                    std::printf(
+                                        "[F1 CAMERA TRAJECTORY] "
+                                        "t=%.3f "
+                                        "prediction_seq=%llu "
+                                        "prediction_valid=%d "
+                                        "prediction_age=%.3f "
+                                        "states=%zu "
+                                        "camera=(%.3f,%.3f,%.3f) "
+                                        "forward=(%.3f,%.3f,%.3f) "
+                                        "projected=%d "
+                                        "left=%zu right=%zu\n",
+
+                                        simulationTime,
+
+                                        static_cast<unsigned long long>(
+                                            mpcPrediction.sequence
+                                        ),
+
+                                        static_cast<int>(
+                                            mpcPrediction.valid
+                                        ),
+
+                                        simulationTime -
+                                            mpcPrediction.timestamp,
+
+                                        mpcPrediction.stateCount,
+
+                                        projectionPose.position[0],
+                                        projectionPose.position[1],
+                                        projectionPose.position[2],
+
+                                        -projectionPose.rotation[2],
+                                        -projectionPose.rotation[5],
+                                        -projectionPose.rotation[8],
+
+                                        static_cast<int>(projected),
+
+                                        pendingCameraTrajectory.leftCount,
+                                        pendingCameraTrajectory.rightCount
+                                    );
+                                }
+                              }
 
                             front_camera_next_gpu_time_ +=
                                 cameraPeriod;
@@ -2452,6 +3224,45 @@ void App::Render() {
     const bool renderCamera =
         frontCameraView.has_value();
 
+    // ========================================================
+    // F1 ASYNC READBACK BUFFER RESERVATION
+    // ========================================================
+
+    // Physics lock has already been released.
+
+    if (cameraClockReset) {
+        front_camera_trajectory_ = {};
+        front_camera_renderer_.resetAsyncReadback();
+    }
+
+    bool asyncReserved = false;
+
+    bool asyncSubmitted = false;
+
+    if (renderCamera && enableAsyncReadback) {
+
+        std::string readbackError;
+
+        asyncReserved =
+            front_camera_renderer_.beginAsyncReadback(
+                *frontCameraView,
+                front_camera_last_gpu_time_,
+                front_camera_gpu_frames_ + 1,
+                asyncCameraCapture,
+                readbackError
+            );
+
+        if (!asyncReserved &&
+            !readbackError.empty()) {
+
+            std::fprintf(
+                stderr,
+                "[F1 CAMERA ASYNC] Reservation failed: %s\n",
+                readbackError.c_str()
+            );
+        }
+    }
+
     const auto renderStart =
         LiDARRenderClock::now();
 
@@ -2525,6 +3336,22 @@ void App::Render() {
 
         renderer_->Render(combined);
 
+        // ========================================================
+        // F1 ASYNC READBACK SUBMISSION RESULT
+        // ========================================================
+
+        if (asyncReserved) {
+
+            asyncSubmitted =
+                asyncCameraCapture.submitted == 1;
+
+            front_camera_renderer_.finishAsyncReadback(
+                asyncCameraCapture
+            );
+
+            frontCameraView->asyncReadback.reset();
+        }
+
         // Release submitted LiDAR request.
 
         if (renderLidar) {
@@ -2538,26 +3365,65 @@ void App::Render() {
 
         if (renderCamera) {
 
-            ++front_camera_gpu_frames_;
+          if (!enableAsyncReadback || asyncSubmitted) {
+                front_camera_trajectory_ =
+                    pendingCameraTrajectory;
+          } else {
+                front_camera_trajectory_ = {};
+          }
 
-            if (front_camera_gpu_frames_ == 1 ||
-                front_camera_gpu_frames_ % 30 == 0) {
+          ++front_camera_gpu_frames_;
 
-                std::printf(
-                    "[F1 CAMERA GPU ONLY] "
-                    "t=%.6f "
-                    "submissions=%llu "
-                    "readback=0 "
-                    "target_hz=10.0\n",
-                    front_camera_last_gpu_time_,
-                    static_cast<unsigned long long>(
-                        front_camera_gpu_frames_
-                    )
-                );
+          if (front_camera_gpu_frames_ == 1 ||
+              front_camera_gpu_frames_ % 30 == 0) {
 
-                std::fflush(stdout);
-            }
-        }
+              if (enableAsyncReadback) {
+
+                  const auto stats =
+                      front_camera_renderer_.asyncStatistics();
+
+                  std::printf(
+                      "[F1 CAMERA ASYNC SUBMIT] "
+                      "t=%.6f "
+                      "sequence=%llu "
+                      "reserved=%d "
+                      "submitted=%d "
+                      "free=%zu "
+                      "in_flight=%zu "
+                      "ready=%zu "
+                      "dropped=%llu\n",
+                      front_camera_last_gpu_time_,
+                      static_cast<unsigned long long>(
+                          front_camera_gpu_frames_
+                      ),
+                      static_cast<int>(asyncReserved),
+                      static_cast<int>(asyncSubmitted),
+                      stats.free,
+                      stats.inFlight,
+                      stats.ready,
+                      static_cast<unsigned long long>(
+                          stats.dropped
+                      )
+                  );
+
+              } else {
+
+                  std::printf(
+                      "[F1 CAMERA GPU ONLY] "
+                      "t=%.6f "
+                      "submissions=%llu "
+                      "readback=0 "
+                      "target_hz=10.0\n",
+                      front_camera_last_gpu_time_,
+                      static_cast<unsigned long long>(
+                          front_camera_gpu_frames_
+                      )
+                  );
+              }
+
+              std::fflush(stdout);
+          }
+      }
 
     } else {
 
@@ -2637,6 +3503,133 @@ void App::Render() {
     window_->Present(
         renderer_->GetPixels(target)
     );
+
+
+    // ========================================================
+    // F1 COMPLETED RGB FRAME ACQUISITION
+    // ========================================================
+
+    if (enableAsyncReadback) {
+
+        double captureTimestamp = 0.0;
+
+        std::uint64_t captureSequence = 0;
+
+        std::string captureError;
+
+        const auto consumeStart =
+            std::chrono::steady_clock::now();
+
+        const bool received =
+            front_camera_renderer_.consumeAsyncFrame(
+                front_camera_pixels_,
+                captureTimestamp,
+                captureSequence,
+                captureError
+            );
+
+        const double consumeMs =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() -
+                consumeStart
+            ).count();
+
+        if (received) {
+
+            const auto receivedFrames =
+                front_camera_renderer_.frameCount();
+
+            if (receivedFrames == 1 ||
+                receivedFrames % 30 == 0) {
+
+                std::printf(
+                    "[F1 CAMERA ASYNC FRAME] "
+                    "t=%.6f "
+                    "sequence=%llu "
+                    "received=%llu "
+                    "resolution=%dx%d "
+                    "bytes=%zu "
+                    "consume_ms=%.3f\n",
+                    captureTimestamp,
+                    static_cast<unsigned long long>(
+                        captureSequence
+                    ),
+                    static_cast<unsigned long long>(
+                        receivedFrames
+                    ),
+                    front_camera_renderer_.width(),
+                    front_camera_renderer_.height(),
+                    front_camera_pixels_.size(),
+                    consumeMs
+                );
+
+                std::fflush(stdout);
+            }
+
+            // Save only the first received image for validation.
+
+            if (receivedFrames == 1) {
+
+                std::ofstream output(
+                    "logs/camera/front_rgb_async_first.ppm",
+                    std::ios::binary
+                );
+
+                if (output) {
+
+                    output
+                        << "P6\n"
+                        << front_camera_renderer_.width()
+                        << ' '
+                        << front_camera_renderer_.height()
+                        << "\n255\n";
+
+                    output.write(
+                        reinterpret_cast<const char*>(
+                            front_camera_pixels_.data()
+                        ),
+                        static_cast<std::streamsize>(
+                            front_camera_pixels_.size()
+                        )
+                    );
+
+                    output.flush();
+
+                    if (output.good()) {
+
+                        std::printf(
+                            "[F1 CAMERA ASYNC] "
+                            "First RGB image saved\n"
+                        );
+
+                    } else {
+
+                        std::fprintf(
+                            stderr,
+                            "[F1 CAMERA ASYNC] "
+                            "Image write failed\n"
+                        );
+                    }
+
+                } else {
+
+                    std::fprintf(
+                        stderr,
+                        "[F1 CAMERA ASYNC] "
+                        "Unable to open image output file\n"
+                    );
+                }
+            }
+
+        } else if (!captureError.empty()) {
+
+            std::fprintf(
+                stderr,
+                "[F1 CAMERA ASYNC] Consumption failed: %s\n",
+                captureError.c_str()
+            );
+        }
+    }
 }
 
 
@@ -2733,6 +3726,21 @@ void App::InitializeFrontCamera()
 
 void App::ResetFrontCamera()
 {
+
+    // Unregister the borrowed GPU texture before
+    // releasing camera rendering resources.
+    front_camera_trajectory_ = {};
+    if (front_camera_texture_ != 0) {
+
+        if (imgui_bridge_) {
+
+            imgui_bridge_->UnregisterExternalTexture(
+                front_camera_texture_
+            );
+        }
+
+        front_camera_texture_ = 0;
+    }
     front_camera_enabled_ = false;
     front_camera_next_gpu_time_ = -1.0;
     front_camera_last_gpu_time_ = -1.0;
@@ -3799,8 +4807,10 @@ void App::BuildGui() {
   // Independent perspective visualization.
   DrawLiDARViewGui();
 
+  DrawFrontCameraGui();
+
   // Independent Bird's-Eye View.
-  DrawLiDARBEVGui();  
+  // DrawLiDARBEVGui();
   
   if (tmp_.toolbar) {
     if (ImGui::Begin("ToolBar")) {

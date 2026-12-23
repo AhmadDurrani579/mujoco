@@ -43,8 +43,38 @@ class RenderTarget : public mjrfRenderTarget {
   void Prepare(int width, int height);
 
   // Reads the pixels from the render target texture.
-  void ReadColorPixels(filament::Renderer* renderer, uint8_t* bytes,
-                       size_t num_bytes);
+  // Reads pixels using the existing readback interface.
+  void ReadColorPixels(
+      filament::Renderer* renderer,
+      uint8_t* bytes,
+      size_t num_bytes
+  );
+
+  // ============================================================
+  // F1 ASYNCHRONOUS GPU READBACK
+  // ============================================================
+
+  using ReadbackCallback = void (*)(
+      void* buffer,
+      size_t num_bytes,
+      void* user_data
+  );
+
+  // Submit a GPU-to-CPU readback with completion notification.
+  //
+  // The caller must retain the destination buffer and user data
+  // until Filament invokes the completion callback.
+  //
+  // A true return value means the request was submitted,
+  // not that the image is already available.
+
+  [[nodiscard]] bool ReadColorPixelsAsync(
+      filament::Renderer* renderer,
+      uint8_t* bytes,
+      size_t num_bytes,
+      ReadbackCallback callback,
+      void* user_data
+  );
 
   // Returns the color texture.
   Texture* GetColorTexture() const;

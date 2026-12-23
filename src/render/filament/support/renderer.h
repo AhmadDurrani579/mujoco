@@ -107,6 +107,38 @@ class Renderer {
     // F1_GPU_TEXTURE_RENDERING
     bool readback = true;
 
+    // ============================================================
+    // F1_ASYNC_CAMERA_READBACK
+    // ============================================================
+
+    struct AsyncReadback {
+
+        // Preallocated CPU destination buffer.
+        void* output = nullptr;
+
+        // Destination buffer capacity in bytes.
+        std::size_t numBytes = 0;
+
+        // Native GPU transfer completion callback.
+        void (*completionCallback)(
+            void* buffer,
+            std::size_t numBytes,
+            void* userData
+        ) = nullptr;
+
+        // Caller-owned buffer context.
+        void* userData = nullptr;
+
+        // Submission result:
+        // 0 = not submitted
+        // 1 = submitted
+        int* submitted = nullptr;
+    };
+
+    // Optional asynchronous readback configuration.
+
+    std::optional<AsyncReadback> asyncReadback;
+
     bool post_processing = true;
     bool reflections = true;
     bool shadows = true;

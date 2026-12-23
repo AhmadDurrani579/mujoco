@@ -332,11 +332,35 @@ void mjrf_defaultRenderRequest(mjrfRenderRequest* request);
 
 // A single pixel read operation.
 typedef struct mjrfReadPixelsRequest_ {
-  mjrfRenderTarget* target;       // render target from which to read the image pixels
-  void* output;                   // buffer into which the pixels will be stored
-  mjtSize num_bytes;              // size of output buffer
-  mjrfCallback read_completed;    // callback when read is complete; can use to free output
-  void* user_data;                // user data for read_completed_callback
+
+    mjrfRenderTarget* target;
+
+    void* output;
+
+    mjtSize num_bytes;
+
+    // Existing completion interface.
+    mjrfCallback read_completed;
+
+    // Shared caller-owned callback context.
+    void* user_data;
+
+    // F1_ASYNC_READBACK
+    //
+    // Optional buffer-aware completion callback.
+
+    void (*completion_callback)(
+        void* buffer,
+        size_t num_bytes,
+        void* user_data
+    );
+
+    // GPU submission status.
+    // 0 = not submitted.
+    // 1 = submitted.
+
+    int* submitted;
+
 } mjrfReadRequest;
 
 // Initializes the mjrfReadRequest to default values.
@@ -655,6 +679,7 @@ void mjrf_destroyRenderTarget(mjrfRenderTarget* render_target);
 
 // Resizes the render target to the given width and height.
 void mjrf_resizeRenderTarget(mjrfRenderTarget* render_target, int width, int height);
+
 
 #if defined(__cplusplus)
 }  // extern "C"

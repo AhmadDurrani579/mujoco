@@ -99,6 +99,56 @@ mjrfFrameHandle FilamentContext::Render(
     mju_error("Only one read request is supported for now.");
   }
 
+  // ============================================================
+  // F1_ASYNC_READBACK_SUBMISSION
+  // ============================================================
+
+  const bool hasAsyncReadback =
+      !read_requests.empty() &&
+      read_requests[0].completion_callback != nullptr;
+
+  bool asyncReadbackAttempted = false;
+
+  for (const auto& read : read_requests) {
+
+      if (read.submitted != nullptr) {
+
+          *read.submitted = 0;
+      }
+  }
+
+  auto submitAsyncReadback =
+      [&](const mjrfReadRequest& read) {
+
+          if (asyncReadbackAttempted ||
+              read.target == nullptr ||
+              read.output == nullptr ||
+              read.num_bytes <= 0 ||
+              read.completion_callback == nullptr) {
+
+              return;
+          }
+
+          asyncReadbackAttempted = true;
+
+          auto* target =
+              RenderTarget::downcast(read.target);
+
+          const bool accepted =
+              target->ReadColorPixelsAsync(
+                  renderer_,
+                  static_cast<uint8_t*>(read.output),
+                  static_cast<size_t>(read.num_bytes),
+                  read.completion_callback,
+                  read.user_data
+              );
+
+          if (read.submitted != nullptr) {
+
+              *read.submitted = accepted ? 1 : 0;
+          }
+      };
+
   if constexpr (UTILS_HAS_THREADING) {
     // Wait until previous frame is completed before requesting a new frame.
     engine_->flushAndWait();
@@ -134,9 +184,12 @@ mjrfFrameHandle FilamentContext::Render(
   }
 
   const bool unifiedCameraFrame =
-      hasWindow &&
-      hasOffscreen &&
-      read_requests.empty();
+    hasWindow &&
+    hasOffscreen &&
+    (
+        read_requests.empty() ||
+        hasAsyncReadback
+    );
 
   if (unifiedCameraFrame) {
 
@@ -144,12 +197,37 @@ mjrfFrameHandle FilamentContext::Render(
 
       // Render offscreen LiDAR and camera textures.
 
+      // Render offscreen LiDAR and camera textures.
+
       for (const auto& request : requests) {
-        if (request.target != nullptr) {
-          SceneView::downcast(request.scene)
-              ->Render(renderer_, request);
-        }
+
+          if (request.target != nullptr) {
+
+              SceneView::downcast(request.scene)
+                  ->Render(renderer_, request);
+          }
       }
+
+      // Submit asynchronous camera readback after the
+      // offscreen target has been rendered.
+
+      if (hasAsyncReadback) {
+
+          const auto& read = read_requests[0];
+
+          for (const auto& request : requests) {
+
+              if (request.target != nullptr &&
+                  request.target == read.target) {
+
+                  submitAsyncReadback(read);
+
+                  break;
+              }
+          }
+      }
+
+      // Render the main window and Studio UI.
 
       // Render the main window and Studio UI.
 
@@ -181,7 +259,7 @@ mjrfFrameHandle FilamentContext::Render(
       current_target = request.target;
 
       if (current_target == nullptr) {
-        if (!read_requests.empty()) {
+        if (!read_requests.empty() && !hasAsyncReadback) {
           mju_error("Cannot read pixels from the window.");
         }
 
@@ -242,14 +320,20 @@ mjrfFrameHandle FilamentContext::Render(
           SceneView* scene_view = SceneView::downcast(request.scene);
           scene_view->Render(renderer_, request);
           if (read_request) {
-            RenderTarget* render_target =
-                RenderTarget::downcast(request.target);
+              if (read_request->completion_callback != nullptr) {
+                  submitAsyncReadback(*read_request);
 
-            render_target->ReadColorPixels(
-                renderer_,
-                static_cast<uint8_t*>(read_request->output),
-                read_request->num_bytes
-            );
+              } else {
+
+                  RenderTarget* render_target =
+                      RenderTarget::downcast(request.target);
+
+                  render_target->ReadColorPixels(
+                      renderer_,
+                      static_cast<uint8_t*>(read_request->output),
+                      read_request->num_bytes
+                  );
+              }
           }
         }
       }
@@ -290,7 +374,8 @@ mjrfFrameHandle FilamentContext::Render(
 
   if (!read_requests.empty()) {
 
-    if (read_requests[0].read_completed) {
+   if (!read_requests[0].completion_callback &&
+    read_requests[0].read_completed) {
 
       read_requests[0].read_completed(
           read_requests[0].user_data

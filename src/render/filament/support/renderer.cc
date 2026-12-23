@@ -23,7 +23,7 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
-
+#include <limits>
 #include <mujoco/mjrfilament.h>
 #include <mujoco/mujoco.h>
 #include "render/filament/support/mjrf_ptr.h"
@@ -162,38 +162,187 @@ mjrfTexture* Renderer::GetRenderTargetColorTexture(
 
 
 void Renderer::Render(std::span<const View> views) {
-  std::unordered_set<int> targets;
-  std::vector<mjrfReadRequest> read_requests;
-  std::vector<mjrfRenderRequest> render_requests;
 
-  render_requests.reserve(views.size());
-  for (const View& view : views) {
-    mjrfRenderRequest request;
-    RenderTargetHandle target = UpdateRenderRequest(request, view);
-    if (target != kInvalidRenderTarget) {
-      render_requests.push_back(request);
-      if (view.readback) {
-        targets.insert(target.id);
-      }
+    std::unordered_set<int> targets;
+
+    std::vector<mjrfReadRequest> read_requests;
+
+    std::vector<mjrfRenderRequest> render_requests;
+
+    std::optional<mjrfReadRequest> async_request;
+
+    render_requests.reserve(views.size());
+
+    // ========================================================
+    // Initialize asynchronous submission status
+    // ========================================================
+
+    for (const View& view : views) {
+
+        if (view.asyncReadback.has_value()) {
+
+            const auto& async = *view.asyncReadback;
+
+            if (async.submitted != nullptr) {
+
+                *async.submitted = 0;
+            }
+        }
     }
-  }
 
-  for (int target_id : targets) {
-    if (target_id >= 0 && target_id < static_cast<int>(target_pixels_.size())) {
-      read_requests.emplace_back();
-      UpdateReadRequest(read_requests.back(), RenderTargetHandle{target_id});
+    // ========================================================
+    // Build rendering requests
+    // ========================================================
+
+    for (const View& view : views) {
+
+        mjrfRenderRequest request;
+
+        RenderTargetHandle target =
+            UpdateRenderRequest(request, view);
+
+        if (target == kInvalidRenderTarget) {
+
+            continue;
+        }
+
+        render_requests.push_back(request);
+
+        // ====================================================
+        // Asynchronous GPU readback
+        // ====================================================
+
+        if (view.asyncReadback.has_value()) {
+
+            const auto& async = *view.asyncReadback;
+
+            // Only one native readback request is supported.
+
+            if (async_request.has_value()) {
+
+                continue;
+            }
+
+            // Validate offscreen target and destination buffer.
+
+            if (target.id < 0 ||
+                request.target == nullptr ||
+                async.output == nullptr ||
+                async.numBytes == 0 ||
+                async.completionCallback == nullptr ||
+                async.numBytes >
+                    static_cast<std::size_t>(
+                        std::numeric_limits<mjtSize>::max()
+                    )) {
+
+                continue;
+            }
+
+            mjrfReadRequest read_request;
+
+            mjrf_defaultReadRequest(&read_request);
+
+            read_request.target = request.target;
+
+            read_request.output = async.output;
+
+            read_request.num_bytes =
+                static_cast<mjtSize>(
+                    async.numBytes
+                );
+
+            read_request.completion_callback =
+                async.completionCallback;
+
+            read_request.user_data =
+                async.userData;
+
+            read_request.submitted =
+                async.submitted;
+
+            // Do not invoke the legacy callback.
+
+            read_request.read_completed = nullptr;
+
+            async_request = read_request;
+
+        } else if (view.readback) {
+
+            // Existing synchronous readback path.
+
+            targets.insert(target.id);
+        }
     }
-  }
 
-  mjrfFrameHandle frame = mjrf_render(
-      ctx_.get(), render_requests.data(), render_requests.size(),
-      read_requests.data(), read_requests.size());
-  mjrf_waitForFrame(ctx_.get(), frame);
+    // ========================================================
+    // Build existing synchronous readback requests
+    // ========================================================
 
-  mjrfFrameStats stats;
-  mjrf_defaultFrameStats(&stats);
-  mjrf_getFrameStats(ctx_.get(), frame, &stats);
-  gpu_frame_ms_ = stats.frame_rate > 0 ? 1000.0 / stats.frame_rate : 0;
+    for (int target_id : targets) {
+
+        if (target_id >= 0 &&
+            target_id <
+                static_cast<int>(target_pixels_.size())) {
+
+            read_requests.emplace_back();
+
+            UpdateReadRequest(
+                read_requests.back(),
+                RenderTargetHandle{target_id}
+            );
+        }
+    }
+
+    // ========================================================
+    // Attach asynchronous readback request
+    // ========================================================
+
+    // Preserve existing synchronous readback priority.
+    //
+    // If a synchronous request already exists, the camera
+    // submission remains zero and its reservation can be
+    // cancelled safely by the caller.
+
+    if (async_request.has_value() &&
+        read_requests.empty()) {
+
+        read_requests.push_back(*async_request);
+    }
+
+    // ========================================================
+    // Submit unified rendering frame
+    // ========================================================
+
+    mjrfFrameHandle frame = mjrf_render(
+        ctx_.get(),
+        render_requests.data(),
+        render_requests.size(),
+        read_requests.data(),
+        read_requests.size()
+    );
+
+    // Preserve the existing renderer synchronization.
+
+    mjrf_waitForFrame(ctx_.get(), frame);
+
+    // ========================================================
+    // Existing GPU performance telemetry
+    // ========================================================
+
+    mjrfFrameStats stats;
+
+    mjrf_defaultFrameStats(&stats);
+
+    mjrf_getFrameStats(
+        ctx_.get(),
+        frame,
+        &stats
+    );
+
+    gpu_frame_ms_ =
+        stats.frame_rate > 0
+            ? 1000.0 / stats.frame_rate
+            : 0;
 }
 
 Renderer::RenderTargetHandle Renderer::UpdateRenderRequest(

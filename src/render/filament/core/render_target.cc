@@ -18,7 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
-
+#include <limits>
 #include <backend/DriverEnums.h>
 #include <backend/PixelBufferDescriptor.h>
 #include <filament/Engine.h>
@@ -120,6 +120,132 @@ void RenderTarget::ReadColorPixels(filament::Renderer* renderer, uint8_t* bytes,
   renderer->readPixels(render_target_, 0, 0, width_, height_, std::move(desc));
 }
 
+// ============================================================
+// F1 ASYNCHRONOUS GPU READBACK
+// ============================================================
+
+bool RenderTarget::ReadColorPixelsAsync(
+    filament::Renderer* renderer,
+    uint8_t* bytes,
+    size_t num_bytes,
+    ReadbackCallback callback,
+    void* user_data)
+{
+    // Validate rendering resources and destination buffer.
+
+    if (renderer == nullptr ||
+        render_target_ == nullptr ||
+        bytes == nullptr ||
+        callback == nullptr ||
+        width_ <= 0 ||
+        height_ <= 0) {
+
+        return false;
+    }
+
+    filament::backend::PixelDataFormat format;
+    filament::backend::PixelDataType type;
+
+    size_t bytes_per_pixel = 0;
+
+    // Resolve the native render target pixel format.
+
+    switch (config_.color_format) {
+
+        case mjPIXEL_FORMAT_RGB8:
+
+            format =
+                filament::backend::PixelDataFormat::RGB;
+
+            type =
+                filament::backend::PixelDataType::UBYTE;
+
+            bytes_per_pixel = 3;
+            break;
+
+        case mjPIXEL_FORMAT_RGBA8:
+
+            format =
+                filament::backend::PixelDataFormat::RGBA;
+
+            type =
+                filament::backend::PixelDataType::UBYTE;
+
+            bytes_per_pixel = 4;
+            break;
+
+        case mjPIXEL_FORMAT_R32F:
+
+            format =
+                filament::backend::PixelDataFormat::R;
+
+            type =
+                filament::backend::PixelDataType::FLOAT;
+
+            bytes_per_pixel = sizeof(float);
+            break;
+
+        default:
+
+            return false;
+    }
+
+    const size_t width =
+        static_cast<size_t>(width_);
+
+    const size_t height =
+        static_cast<size_t>(height_);
+
+    // Protect buffer size calculations against overflow.
+
+    constexpr size_t max_size =
+        std::numeric_limits<size_t>::max();
+
+    if (width > max_size / height) {
+        return false;
+    }
+
+    const size_t pixel_count = width * height;
+
+    if (pixel_count > max_size / bytes_per_pixel) {
+        return false;
+    }
+
+    const size_t expected_num_bytes =
+        pixel_count * bytes_per_pixel;
+
+    if (num_bytes != expected_num_bytes) {
+        return false;
+    }
+
+    // Associate the destination buffer with its
+    // completion callback.
+
+    filament::backend::PixelBufferDescriptor descriptor(
+        bytes,
+        num_bytes,
+        format,
+        type,
+        callback,
+        user_data
+    );
+
+    // Submit the GPU readback request.
+    // Called after rendering and before endFrame().
+
+    renderer->readPixels(
+        render_target_,
+        0,
+        0,
+        width_,
+        height_,
+        std::move(descriptor)
+    );
+
+    // Submission accepted. Completion remains pending.
+
+    return true;
+}
 void RenderTarget::Destroy() {
   if (render_target_) {
     engine_->destroy(render_target_);
